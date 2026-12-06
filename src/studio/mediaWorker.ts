@@ -1,0 +1,821 @@
+import {
+  ALL_FORMATS,
+  BlobSource,
+  BufferTarget,
+  EncodedPacket,
+  EncodedPacketSink,
+  EncodedVideoPacketSource,
+  Input,
+  Mp4OutputFormat,
+  Output,
+  QUALITY_HIGH,
+  type VideoCodec,
+  VideoSample,
+  VideoSampleSink,
+  VideoSampleSource,
+} from "mediabunny";
+
+import {
+  areDescriptionsEqual,
+  cloneDecoderConfig,
+  type PacketSlab,
+  packRawPacketsToSlab,
+  type RawPacketInput,
+  unpackSlabToPackets,
+} from "./packetSlab";
+
+type IngestRequest = {
+  type: "ingest";
+  jobId: string;
+  file: File;
+  width: number;
+  height: number;
+  existingDescription?: Uint8Array | null;
+  forceTranscode?: boolean;
+};
+
+type RemuxRequest = {
+  type: "remux";
+  jobId: string;
+  packed: PacketSlab;
+  decoderConfig: VideoDecoderConfig;
+};
+
+type BakeRequest = {
+  type: "bake";
+  jobId: string;
+  packed: PacketSlab;
+  decoderConfig: VideoDecoderConfig;
+  width: number;
+  height: number;
+  codec: VideoCodec;
+};
+
+type CancelRequest = {
+  type: "cancel";
+  jobId: string;
+};
+
+type WorkerRequest = IngestRequest | RemuxRequest | BakeRequest | CancelRequest;
+
+const cancelledJobs = new Set<string>();
+const FILMSTRIP_COUNT = 10;
+const PROGRESS_INTERVAL_MS = 80;
+
+const workerScope = self as unknown as {
+  postMessage: (message: unknown, transfer?: Transferable[]) => void;
+};
+
+const postProgress = (jobId: string, progress: number) => {
+  workerScope.postMessage({ type: "progress", jobId, progress });
+};
+
+const pickEncoderConfig = async (
+  width: number,
+  height: number,
+  framerate: number,
+): Promise<VideoEncoderConfig> => {
+  const pixels = width * height;
+  // Level 5.1 (0x33) for >1080p (4K), Level 4.2 (0x2a) for <=1080p
+  const levelHex = pixels > 2_097_152 ? "33" : "2a";
+  const bitrate = Math.max(
+    2_000_000,
+    Math.min(18_000_000, Math.round(pixels * 5.5)),
+  );
+
+  const candidates: VideoEncoderConfig[] = [
+    {
+      codec: `avc1.42c0${levelHex}`,
+      width,
+      height,
+      bitrate,
+      framerate,
+      hardwareAcceleration: "prefer-hardware",
+      latencyMode: "realtime",
+      avc: { format: "avc" },
+    },
+    {
+      codec: `avc1.42e0${levelHex}`,
+      width,
+      height,
+      bitrate,
+      framerate,
+      hardwareAcceleration: "prefer-hardware",
+      latencyMode: "realtime",
+      avc: { format: "avc" },
+    },
+    {
+      codec: `avc1.4200${levelHex}`,
+      width,
+      height,
+      bitrate,
+      framerate,
+      hardwareAcceleration: "no-preference",
+      latencyMode: "realtime",
+      avc: { format: "avc" },
+    },
+    {
+      codec: `avc1.42c0${levelHex}`,
+      width,
+      height,
+      bitrate,
+      framerate,
+      hardwareAcceleration: "no-preference",
+      latencyMode: "quality",
+      avc: { format: "avc" },
+    },
+    {
+      codec: `avc1.4d40${levelHex}`,
+      width,
+      height,
+      bitrate,
+      framerate,
+      hardwareAcceleration: "prefer-hardware",
+      latencyMode: "realtime",
+      avc: { format: "avc" },
+    },
+  ];
+
+  for (const cfg of candidates) {
+    try {
+      const support = await VideoEncoder.isConfigSupported(cfg);
+      if (support.supported && support.config) {
+        return { ...cfg, ...support.config, avc: { format: "avc" } };
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  throw new Error(
+    `No supported H.264 encoder config for ${width}x${height} in this browser.`,
+  );
+};
+
+const drawCoverFrame = (
+  source: VideoFrame | VideoSample,
+  srcW: number,
+  srcH: number,
+  canvas: OffscreenCanvas,
+  ctx: OffscreenCanvasRenderingContext2D,
+) => {
+  const scale = Math.max(canvas.width / srcW, canvas.height / srcH);
+  const drawW = srcW * scale;
+  const drawH = srcH * scale;
+  const dx = (canvas.width - drawW) / 2;
+  const dy = (canvas.height - drawH) / 2;
+  if ("draw" in source) {
+    source.draw(ctx, dx, dy, drawW, drawH);
+  } else {
+    ctx.drawImage(source, dx, dy, drawW, drawH);
+  }
+};
+
+const captureThumbnailsFromTrack = async (
+  track: NonNullable<Awaited<ReturnType<Input["getPrimaryVideoTrack"]>>>,
+  duration: number,
+  width: number,
+  height: number,
+): Promise<Blob[]> => {
+  const thumbW = 96;
+  const thumbH = Math.max(32, Math.round((thumbW * height) / width));
+  const canvas = new OffscreenCanvas(thumbW, thumbH);
+  const ctx = canvas.getContext("2d", { alpha: false });
+  if (!ctx) return [];
+
+  const sink = new VideoSampleSink(track);
+  const count = Math.min(FILMSTRIP_COUNT, Math.max(1, Math.ceil(duration * 2)));
+  const timestamps = Array.from({ length: count }, (_, i) =>
+    Math.max(0, (i / Math.max(1, count)) * Math.max(0.01, duration - 0.05)),
+  );
+
+  const blobs: Blob[] = [];
+  for await (const sample of sink.samplesAtTimestamps(timestamps)) {
+    if (!sample) continue;
+    drawCoverFrame(
+      sample,
+      sample.displayWidth || sample.codedWidth || thumbW,
+      sample.displayHeight || sample.codedHeight || thumbH,
+      canvas,
+      ctx,
+    );
+    sample.close();
+    blobs.push(
+      await canvas.convertToBlob({ type: "image/jpeg", quality: 0.65 }),
+    );
+  }
+  return blobs;
+};
+
+const handleIngest = async (req: IngestRequest) => {
+  const t0 = performance.now();
+  const { jobId, file, width, height, existingDescription, forceTranscode } = req;
+
+  const input = new Input({
+    formats: ALL_FORMATS,
+    source: new BlobSource(file),
+  });
+
+  const track = await input.getPrimaryVideoTrack();
+  if (!track) throw new Error("No video track found in this file.");
+  const canDecode = await track.canDecode();
+  if (!canDecode) {
+    throw new Error(
+      "This browser cannot decode the video codec in this file. Try MP4/H.264 or WebM.",
+    );
+  }
+
+  const sourceDecoderConfig = await track.getDecoderConfig();
+  if (!sourceDecoderConfig) {
+    throw new Error("Could not read decoder config from video track.");
+  }
+
+  const [codedW, codedH, rotation, durationRaw, packetStats] =
+    await Promise.all([
+      track.getCodedWidth(),
+      track.getCodedHeight(),
+      track.getRotation(),
+      track.computeDuration(),
+      track.computePacketStats(120),
+    ]);
+
+  const duration = Math.max(0.033, durationRaw || 1);
+  const estimatedFps = Math.max(
+    1,
+    Math.min(
+      120,
+      Math.round(
+        isFinite(packetStats.averagePacketRate) &&
+          packetStats.averagePacketRate > 0
+          ? packetStats.averagePacketRate
+          : 30,
+      ),
+    ),
+  );
+
+  // Fast Path: Already Constrained/Baseline H.264 at exact dimensions, 0 rotation, compatible SPS/PPS
+  const isBaselineH264 = /^avc1\.42/i.test(sourceDecoderConfig.codec);
+  const dimsMatch = codedW === width && codedH === height && rotation === 0;
+  const descCompatible =
+    !existingDescription ||
+    areDescriptionsEqual(sourceDecoderConfig.description, existingDescription);
+
+  if (!forceTranscode && isBaselineH264 && dimsMatch && descCompatible) {
+    const pktSink = new EncodedPacketSink(track);
+    const directPackets: RawPacketInput[] = [];
+    let prevTs = -Infinity;
+    let monotonic = true;
+
+    for await (const pkt of pktSink.packets()) {
+      if (cancelledJobs.has(jobId)) return;
+      if (pkt.timestamp < prevTs - 0.0005) {
+        monotonic = false;
+        break;
+      }
+      prevTs = pkt.timestamp;
+      directPackets.push({
+        data: pkt.data,
+        isKey: pkt.type === "key",
+        timestamp: pkt.timestamp,
+        duration: pkt.duration || 1 / estimatedFps,
+      });
+    }
+
+    if (monotonic && directPackets.length > 0) {
+      postProgress(jobId, 0.7);
+      const thumbnails = await captureThumbnailsFromTrack(
+        track,
+        duration,
+        width,
+        height,
+      );
+      if (cancelledJobs.has(jobId)) return;
+
+      const { packed, transferables } = packRawPacketsToSlab(directPackets);
+      const totalDur = directPackets.reduce((a, p) => a + p.duration, 0);
+      const fps =
+        totalDur > 0 ? Math.max(1, Math.round(directPackets.length / totalDur)) : estimatedFps;
+      const elapsedMs = Math.round(performance.now() - t0);
+
+      postProgress(jobId, 1);
+      workerScope.postMessage(
+        {
+          type: "ingest_done",
+          jobId,
+          mode: "direct",
+          elapsedMs,
+          packed,
+          decoderConfig: cloneDecoderConfig(sourceDecoderConfig),
+          thumbnails,
+          fps,
+          durationSec: totalDur,
+        },
+        transferables,
+      );
+      return;
+    }
+  }
+
+  // Pipelined Hardware WebCodecs Transcode Path (Zero intermediate MP4 mux/demux!)
+  const encoderConfig = await pickEncoderConfig(width, height, estimatedFps);
+  const keyFrameEvery = Math.max(24, Math.round(estimatedFps * 2));
+
+  const encodedPackets: RawPacketInput[] = [];
+  let outputDecoderConfig: VideoDecoderConfig | null = null;
+  let fatalError: Error | null = null;
+
+  const needsCanvasResize =
+    codedW !== width || codedH !== height || rotation !== 0;
+
+  let resizeCanvas: OffscreenCanvas | null = null;
+  let resizeCtx: OffscreenCanvasRenderingContext2D | null = null;
+  if (needsCanvasResize) {
+    resizeCanvas = new OffscreenCanvas(width, height);
+    resizeCtx = resizeCanvas.getContext("2d", {
+      alpha: false,
+      desynchronized: true,
+    });
+  }
+
+  const thumbW = 96;
+  const thumbH = Math.max(32, Math.round((thumbW * height) / width));
+  const thumbPromises: Promise<Blob>[] = [];
+  const thumbIntervalSec = duration / FILMSTRIP_COUNT;
+  let nextThumbSec = 0;
+
+  let encodeDequeueWaiter: (() => void) | null = null;
+  let decodeDequeueWaiter: (() => void) | null = null;
+
+  const encoder = new VideoEncoder({
+    output: (chunk, meta) => {
+      if (meta?.decoderConfig && !outputDecoderConfig) {
+        outputDecoderConfig = cloneDecoderConfig(meta.decoderConfig);
+      }
+      const data = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(data);
+      encodedPackets.push({
+        data,
+        isKey: chunk.type === "key",
+        timestamp: chunk.timestamp / 1_000_000,
+        duration: (chunk.duration ?? Math.round(1_000_000 / estimatedFps)) / 1_000_000,
+      });
+    },
+    error: (err) => {
+      fatalError = err instanceof Error ? err : new Error(String(err));
+      encodeDequeueWaiter?.();
+      decodeDequeueWaiter?.();
+    },
+  });
+
+  encoder.addEventListener("dequeue", () => {
+    if (encodeDequeueWaiter) {
+      const fn = encodeDequeueWaiter;
+      encodeDequeueWaiter = null;
+      fn();
+    }
+  });
+
+  encoder.configure(encoderConfig);
+
+  let decodedFrameIndex = 0;
+  let lastProgressAt = 0;
+
+  const decoder = new VideoDecoder({
+    output: (frame) => {
+      try {
+        if (fatalError || cancelledJobs.has(jobId)) {
+          frame.close();
+          return;
+        }
+
+        const tsSec = frame.timestamp / 1_000_000;
+        const isKey = decodedFrameIndex % keyFrameEvery === 0;
+        decodedFrameIndex++;
+
+        // Fire-and-forget async thumbnail on dedicated mini canvas (never stalls encode!)
+        if (thumbPromises.length < FILMSTRIP_COUNT && tsSec >= nextThumbSec) {
+          nextThumbSec = (thumbPromises.length + 1) * thumbIntervalSec;
+          const tc = new OffscreenCanvas(thumbW, thumbH);
+          const tctx = tc.getContext("2d", { alpha: false });
+          if (tctx) {
+            drawCoverFrame(
+              frame,
+              frame.displayWidth || frame.codedWidth || thumbW,
+              frame.displayHeight || frame.codedHeight || thumbH,
+              tc,
+              tctx,
+            );
+            thumbPromises.push(
+              tc.convertToBlob({ type: "image/jpeg", quality: 0.65 }),
+            );
+          }
+        }
+
+        // Zero-copy passthrough when dimensions match, single-blit otherwise
+        if (
+          !needsCanvasResize &&
+          frame.displayWidth === width &&
+          frame.displayHeight === height
+        ) {
+          encoder.encode(frame, { keyFrame: isKey });
+          frame.close();
+        } else {
+          if (!resizeCanvas || !resizeCtx) {
+            resizeCanvas = new OffscreenCanvas(width, height);
+            resizeCtx = resizeCanvas.getContext("2d", {
+              alpha: false,
+              desynchronized: true,
+            });
+          }
+          if (resizeCtx) {
+            if (rotation !== 0) {
+              resizeCtx.save();
+              resizeCtx.translate(width / 2, height / 2);
+              resizeCtx.rotate((rotation * Math.PI) / 180);
+              const rotated = rotation === 90 || rotation === 270;
+              const srcW = frame.codedWidth;
+              const srcH = frame.codedHeight;
+              const targetW = rotated ? height : width;
+              const targetH = rotated ? width : height;
+              const scale = Math.max(targetW / srcW, targetH / srcH);
+              const dw = srcW * scale;
+              const dh = srcH * scale;
+              resizeCtx.drawImage(frame, -dw / 2, -dh / 2, dw, dh);
+              resizeCtx.restore();
+            } else {
+              drawCoverFrame(
+                frame,
+                frame.displayWidth || frame.codedWidth,
+                frame.displayHeight || frame.codedHeight,
+                resizeCanvas,
+                resizeCtx,
+              );
+            }
+            const resizedFrame = new VideoFrame(resizeCanvas, {
+              timestamp: frame.timestamp,
+              duration:
+                frame.duration ?? Math.round(1_000_000 / estimatedFps),
+            });
+            frame.close();
+            encoder.encode(resizedFrame, { keyFrame: isKey });
+            resizedFrame.close();
+          } else {
+            frame.close();
+          }
+        }
+
+        const now = performance.now();
+        if (now - lastProgressAt >= PROGRESS_INTERVAL_MS) {
+          lastProgressAt = now;
+          postProgress(jobId, Math.min(0.95, (tsSec / duration) * 0.95));
+        }
+      } catch (err) {
+        frame.close();
+        fatalError = err instanceof Error ? err : new Error(String(err));
+      }
+    },
+    error: (err) => {
+      fatalError = err instanceof Error ? err : new Error(String(err));
+      decodeDequeueWaiter?.();
+      encodeDequeueWaiter?.();
+    },
+  });
+
+  decoder.addEventListener("dequeue", () => {
+    if (decodeDequeueWaiter) {
+      const fn = decodeDequeueWaiter;
+      decodeDequeueWaiter = null;
+      fn();
+    }
+  });
+
+  decoder.configure({
+    ...sourceDecoderConfig,
+    hardwareAcceleration: "prefer-hardware",
+  });
+
+  const pktSink = new EncodedPacketSink(track);
+  let seenFirstKey = false;
+
+  try {
+    for await (const pkt of pktSink.packets()) {
+      if (cancelledJobs.has(jobId)) {
+        decoder.close();
+        encoder.close();
+        return;
+      }
+      if (fatalError) throw fatalError;
+      if (!seenFirstKey) {
+        if (pkt.type !== "key") continue;
+        seenFirstKey = true;
+      }
+
+      // Pipelined backpressure: keep up to 10 frames in flight across GPU decode + encode
+      while (
+        !fatalError &&
+        !cancelledJobs.has(jobId) &&
+        (decoder.decodeQueueSize >= 10 || encoder.encodeQueueSize >= 10)
+      ) {
+        await new Promise<void>((resolve) => {
+          if (encoder.encodeQueueSize >= 10) {
+            encodeDequeueWaiter = resolve;
+          } else {
+            decodeDequeueWaiter = resolve;
+          }
+          setTimeout(resolve, 16);
+        });
+      }
+
+      if (cancelledJobs.has(jobId)) {
+        decoder.close();
+        encoder.close();
+        return;
+      }
+      if (fatalError) throw fatalError;
+
+      decoder.decode(pkt.toEncodedVideoChunk());
+    }
+
+    await decoder.flush();
+    decoder.close();
+    await encoder.flush();
+    encoder.close();
+  } catch (err) {
+    try {
+      if (decoder.state !== "closed") decoder.close();
+    } catch {
+      // ignore
+    }
+    try {
+      if (encoder.state !== "closed") encoder.close();
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+
+  if (fatalError) throw fatalError;
+  if (cancelledJobs.has(jobId)) return;
+
+  if (encodedPackets.length === 0) {
+    throw new Error("Encoder produced zero video frames.");
+  }
+
+  const finalDecoderConfig: VideoDecoderConfig = outputDecoderConfig ?? {
+    codec: encoderConfig.codec,
+    codedWidth: width,
+    codedHeight: height,
+  };
+
+  // Normalize durations cleanly if encoder omitted last duration
+  const defaultDur = 1 / estimatedFps;
+  for (let i = 0; i < encodedPackets.length; i++) {
+    if (encodedPackets[i].duration <= 0) {
+      const next = encodedPackets[i + 1];
+      encodedPackets[i].duration =
+        next && next.timestamp > encodedPackets[i].timestamp
+          ? next.timestamp - encodedPackets[i].timestamp
+          : defaultDur;
+    }
+  }
+
+  const thumbnails = await Promise.all(thumbPromises);
+  const { packed, transferables } = packRawPacketsToSlab(encodedPackets);
+  const totalDur = encodedPackets.reduce((a, p) => a + p.duration, 0);
+  const fps =
+    totalDur > 0
+      ? Math.max(1, Math.round(encodedPackets.length / totalDur))
+      : estimatedFps;
+  const elapsedMs = Math.round(performance.now() - t0);
+
+  postProgress(jobId, 1);
+  workerScope.postMessage(
+    {
+      type: "ingest_done",
+      jobId,
+      mode: "hardware",
+      elapsedMs,
+      packed,
+      decoderConfig: finalDecoderConfig,
+      thumbnails,
+      fps,
+      durationSec: totalDur,
+    },
+    transferables,
+  );
+};
+
+const handleRemux = async (req: RemuxRequest) => {
+  const t0 = performance.now();
+  const { jobId, packed, decoderConfig } = req;
+  const packets = unpackSlabToPackets(packed);
+
+  const source = new EncodedVideoPacketSource("avc");
+  const output = new Output({
+    target: new BufferTarget(),
+    format: new Mp4OutputFormat(),
+  });
+  output.addVideoTrack(source);
+  await output.start();
+
+  // Pass decoderConfig once on packet 0, zero requestAnimationFrame stalls!
+  for (let i = 0; i < packets.length; i++) {
+    const p = packets[i];
+    const ep = new EncodedPacket(p.data, p.type, p.timestamp, p.duration);
+    if (i === 0) {
+      await source.add(ep, { decoderConfig });
+    } else {
+      await source.add(ep);
+    }
+  }
+
+  await output.finalize();
+  const buffer = output.target.buffer;
+  if (!buffer) throw new Error("Failed to assemble MP4 output.");
+
+  const elapsedMs = Math.round(performance.now() - t0);
+  workerScope.postMessage(
+    { type: "remux_done", jobId, buffer, elapsedMs },
+    [buffer],
+  );
+};
+
+const handleBake = async (req: BakeRequest) => {
+  const t0 = performance.now();
+  const { jobId, packed, decoderConfig, width, height, codec } = req;
+  const packets = unpackSlabToPackets(packed);
+  if (packets.length === 0) throw new Error("No packets to bake.");
+
+  const output = new Output({
+    format: new Mp4OutputFormat(),
+    target: new BufferTarget(),
+  });
+
+  const sampleSource = new VideoSampleSource({
+    codec,
+    quality: QUALITY_HIGH,
+    hardwareAcceleration: "prefer-hardware",
+    latencyMode: "realtime",
+    keyFrameInterval: 2,
+    transform: { width, height, fit: "cover" },
+  });
+
+  output.addVideoTrack(sampleSource);
+  await output.start();
+
+  // Decoupled async queue so GPU VideoDecoder runs ahead while VideoSampleSource encodes
+  const frameQueue: { frame: VideoFrame; timestamp: number; duration: number }[] = [];
+  const fedTimings: { timestamp: number; duration: number }[] = [];
+  let queueNotify: (() => void) | null = null;
+  let decodeDone = false;
+  let fatalError: Error | null = null;
+  let decodeDequeueWaiter: (() => void) | null = null;
+
+  const notifyQueue = () => {
+    const fn = queueNotify;
+    queueNotify = null;
+    if (fn) fn();
+  };
+
+  const notifyDequeue = () => {
+    const fn = decodeDequeueWaiter;
+    decodeDequeueWaiter = null;
+    if (fn) fn();
+  };
+
+  const decoder = new VideoDecoder({
+    output: (frame) => {
+      const timing = fedTimings.shift();
+      frameQueue.push({
+        frame,
+        timestamp: timing ? timing.timestamp : frame.timestamp / 1_000_000,
+        duration:
+          timing && timing.duration > 0
+            ? timing.duration
+            : (frame.duration ?? 33_333) / 1_000_000,
+      });
+      notifyQueue();
+    },
+    error: (err) => {
+      fatalError = err instanceof Error ? err : new Error(String(err));
+      notifyQueue();
+      notifyDequeue();
+    },
+  });
+
+  decoder.addEventListener("dequeue", notifyDequeue);
+
+  decoder.configure({
+    ...decoderConfig,
+    hardwareAcceleration: "prefer-hardware",
+  });
+
+  const total = packets.length;
+  let bakedCount = 0;
+  let lastProgressAt = 0;
+
+  // Consumer: wraps VideoFrame directly in zero-copy VideoSample -> hardware encoder
+  const consumerPromise = (async () => {
+    while (true) {
+      if (fatalError) throw fatalError;
+      const item = frameQueue.shift();
+      if (!item) {
+        if (decodeDone) break;
+        await new Promise<void>((resolve) => {
+          queueNotify = resolve;
+        });
+        continue;
+      }
+
+      const sample = new VideoSample(item.frame, {
+        timestamp: item.timestamp,
+        duration: item.duration,
+      });
+      try {
+        await sampleSource.add(sample);
+      } finally {
+        sample.close();
+        item.frame.close();
+      }
+
+      bakedCount++;
+      const now = performance.now();
+      if (now - lastProgressAt >= PROGRESS_INTERVAL_MS || bakedCount === total) {
+        lastProgressAt = now;
+        postProgress(jobId, Math.min(0.98, bakedCount / total));
+      }
+    }
+  })();
+
+  // Producer: feeds moshed packets into hardware VideoDecoder
+  try {
+    for (let i = 0; i < total; i++) {
+      if (fatalError) throw fatalError;
+      while (
+        !fatalError &&
+        (decoder.decodeQueueSize >= 10 || frameQueue.length >= 12)
+      ) {
+        await new Promise<void>((resolve) => {
+          decodeDequeueWaiter = resolve;
+          setTimeout(resolve, 12);
+        });
+      }
+      if (fatalError) throw fatalError;
+      const pkt = packets[i];
+      fedTimings.push({ timestamp: pkt.timestamp, duration: pkt.duration });
+      decoder.decode(
+        new EncodedVideoChunk({
+          type: pkt.type,
+          timestamp: Math.round(pkt.timestamp * 1_000_000),
+          duration: Math.max(1, Math.round(pkt.duration * 1_000_000)),
+          data: pkt.data,
+        }),
+      );
+    }
+    await decoder.flush();
+  } finally {
+    decodeDone = true;
+    notifyQueue();
+    try {
+      if (decoder.state !== "closed") decoder.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  await consumerPromise;
+  await output.finalize();
+
+  const buffer = output.target.buffer;
+  if (!buffer) throw new Error("Bake produced an empty MP4 buffer.");
+
+  const elapsedMs = Math.round(performance.now() - t0);
+  postProgress(jobId, 1);
+  workerScope.postMessage(
+    { type: "bake_done", jobId, buffer, elapsedMs },
+    [buffer],
+  );
+};
+
+self.onmessage = async (evt: MessageEvent<WorkerRequest>) => {
+  const req = evt.data;
+  if (req.type === "cancel") {
+    cancelledJobs.add(req.jobId);
+    return;
+  }
+
+  try {
+    if (req.type === "ingest") {
+      await handleIngest(req);
+    } else if (req.type === "remux") {
+      await handleRemux(req);
+    } else if (req.type === "bake") {
+      await handleBake(req);
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    workerScope.postMessage({ type: "error", jobId: req.jobId, error: message });
+  } finally {
+    cancelledJobs.delete(req.jobId);
+  }
+};

@@ -1002,6 +1002,16 @@
   cursor: ew-resize;
 }
 
+.nle-ruler-ticks {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 28px;
+  pointer-events: none;
+  z-index: 2;
+}
+
 .nle-tick {
   position: absolute;
   top: 0;
@@ -1271,9 +1281,10 @@
   position: absolute;
   top: 0;
   bottom: 0;
+  left: 0;
   z-index: 15;
   pointer-events: none;
-  transform: translateX(-1px);
+  will-change: transform;
 }
 
 .nle-playhead-head {

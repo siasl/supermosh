@@ -1,8 +1,8 @@
-import { RefObject } from "react";
+import { memo, type RefObject } from "react";
 
-import { formatSeconds } from "./engine";
+import { formatMs, formatSeconds } from "./engine";
 import { PlusIcon, TrashIcon, UploadIcon } from "./Icons";
-import { MediaItem } from "./types";
+import type { MediaItem } from "./types";
 
 type MediaBinProps = {
   medias: MediaItem[];
@@ -19,7 +19,13 @@ type MediaBinProps = {
   onResizeAll: () => void;
 };
 
-export const MediaBin = ({
+const MODE_LABELS: Record<NonNullable<MediaItem["ingestMode"]>, string> = {
+  direct: "Direct",
+  hardware: "HW",
+  cached: "Cache",
+};
+
+export const MediaBin = memo(function MediaBin({
   medias,
   projectWidth,
   projectHeight,
@@ -32,7 +38,7 @@ export const MediaBin = ({
   onCancelConversion,
   onRetryConversion,
   onResizeAll,
-}: MediaBinProps) => {
+}: MediaBinProps) {
   const anyConverting = medias.some((m) => m.status === "converting");
   const needsResizeCount = medias.filter(
     (m) =>
@@ -52,7 +58,6 @@ export const MediaBin = ({
             type="button"
             className="nle-btn nle-btn-sm nle-btn-accent-subtle"
             onClick={() => fileInputRef.current?.click()}
-            disabled={anyConverting}
           >
             <UploadIcon size={14} />
             <span>Import</span>
@@ -98,8 +103,8 @@ export const MediaBin = ({
           <div className="nle-empty-state">
             <p className="nle-empty-title">No footage imported</p>
             <p className="nle-empty-desc">
-              Drop MP4, WebM, or MOV files anywhere in this window, or import
-              clips to convert them to baseline H.264 for datamoshing.
+              Drop MP4, WebM, or MOV files anywhere in this window. Multiple
+              files transcode in parallel via Web Workers and hardware WebCodecs.
             </p>
             <button
               type="button"
@@ -131,7 +136,10 @@ export const MediaBin = ({
                       e.preventDefault();
                       return;
                     }
-                    e.dataTransfer.setData("application/x-supermosh-media", media.id);
+                    e.dataTransfer.setData(
+                      "application/x-supermosh-media",
+                      media.id,
+                    );
                     e.dataTransfer.effectAllowed = "copy";
                   }}
                 >
@@ -178,7 +186,7 @@ export const MediaBin = ({
                             />
                           </div>
                           <span className="nle-mono nle-text-muted">
-                            Encoding H.264 {Math.round(media.progress * 100)}%
+                            Worker H.264 {Math.round(media.progress * 100)}%
                           </span>
                         </div>
                       )}
@@ -186,14 +194,16 @@ export const MediaBin = ({
                       {media.status === "ready" && (
                         <div className="nle-media-specs nle-mono">
                           <span>{media.pkts.length}f</span>
-                          <span>{media.keyframeIndices.length} keys</span>
+                          <span>{media.keyframeIndices.length}k</span>
                           {sizeMismatch ? (
                             <span className="nle-text-warn">
                               {media.width}x{media.height}
                             </span>
                           ) : (
                             <span className="nle-text-ok">
-                              {media.width}x{media.height}
+                              {media.ingestMs !== undefined && media.ingestMode
+                                ? `${formatMs(media.ingestMs)} ${MODE_LABELS[media.ingestMode]}`
+                                : `${media.width}x${media.height}`}
                             </span>
                           )}
                         </div>
@@ -267,4 +277,4 @@ export const MediaBin = ({
       </div>
     </aside>
   );
-};
+});

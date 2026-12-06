@@ -1,38 +1,40 @@
 import "./Studio.css";
 
-import { VideoCodec } from "mediabunny";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
 import {
-  bakeMoshVideo,
   buildSequencePlan,
-  CancelledError,
   clampClipToMedia,
   findNearestDeltaFrame,
-  remuxMoshToMp4,
-  transcodeAndExtractMedia,
 } from "./engine";
 import { ExportModal } from "./ExportModal";
 import {
   DownloadIcon,
   KeyboardIcon,
   RedoIcon,
-  RenderIcon,
   SwapIcon,
   UndoIcon,
 } from "./Icons";
 import { Inspector } from "./Inspector";
 import { MediaBin } from "./MediaBin";
 import { Monitor } from "./Monitor";
+import { areDescriptionsEqual } from "./packetSlab";
 import { ShortcutsModal } from "./ShortcutsModal";
 import { Timeline } from "./Timeline";
 import {
-  MediaItem,
-  MonitorMode,
+  type ExportVideoCodec,
+  type MediaItem,
+  type MonitorMode,
   RESOLUTION_PRESETS,
-  TimelineClip,
+  type TimelineClip,
 } from "./types";
+import {
+  bakePlanInWorker,
+  cancelWorkerJob,
+  ingestMediaInWorker,
+  remuxPlanInWorker,
+} from "./workerPool";
 
 const makeId = () =>
   `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -58,18 +60,18 @@ export const Studio = () => {
   const [monitorMode, setMonitorMode] = useState<MonitorMode>("program");
   const [playheadFrame, setPlayheadFrame] = useState(0);
 
-  // Mobile / tablet side-panel tab
   const [drawerTab, setDrawerTab] = useState<"media" | "inspector">("media");
 
-  // Render & bake state
-  const [renderedUrl, setRenderedUrl] = useState("");
+  // Export (worker remux & worker direct bake) state
+  const [remuxUrl, setRemuxUrl] = useState("");
+  const [remuxMs, setRemuxMs] = useState<number | null>(null);
+  const [isRemuxing, setIsRemuxing] = useState(false);
+
   const [bakedUrl, setBakedUrl] = useState("");
-  const [isRenderStale, setIsRenderStale] = useState(true);
-  const [isRendering, setIsRendering] = useState(false);
-  const [renderProgress, setRenderProgress] = useState(0);
-  const [renderError, setRenderError] = useState("");
+  const [bakeMs, setBakeMs] = useState<number | null>(null);
   const [isBaking, setIsBaking] = useState(false);
   const [bakeProgress, setBakeProgress] = useState(0);
+  const [exportError, setExportError] = useState("");
 
   // Modals & drag state
   const [exportOpen, setExportOpen] = useState(false);
@@ -77,7 +79,10 @@ export const Studio = () => {
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const cancelledIdsRef = useRef<Set<string>>(new Set());
+  const mediasRef = useRef(medias);
+  mediasRef.current = medias;
+  const decoderConfigRef = useRef(decoderConfig);
+  decoderConfigRef.current = decoderConfig;
 
   const plan = useMemo(() => buildSequencePlan(clips, medias), [clips, medias]);
 
@@ -90,13 +95,19 @@ export const Studio = () => {
     }
   }, [plan.totalFrames, playheadFrame]);
 
-  // Mark render stale whenever clips change
-  const markStale = useCallback(() => {
-    setIsRenderStale(true);
+  // Invalidate cached export URLs when sequence changes
+  const clearExportArtifacts = useCallback(() => {
+    setRemuxUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return "";
+    });
+    setRemuxMs(null);
     setBakedUrl((prev) => {
       if (prev) URL.revokeObjectURL(prev);
       return "";
     });
+    setBakeMs(null);
+    setExportError("");
   }, []);
 
   const recordHistorySnapshot = useCallback(() => {
@@ -120,9 +131,9 @@ export const Studio = () => {
         }
         return next;
       });
-      markStale();
+      clearExportArtifacts();
     },
-    [markStale],
+    [clearExportArtifacts],
   );
 
   const undo = useCallback(() => {
@@ -133,10 +144,10 @@ export const Studio = () => {
         setFuture((f) => [current, ...f.slice(0, MAX_HISTORY - 1)]);
         return previous;
       });
-      markStale();
+      clearExportArtifacts();
       return prevPast.slice(0, -1);
     });
-  }, [markStale]);
+  }, [clearExportArtifacts]);
 
   const redo = useCallback(() => {
     setFuture((prevFuture) => {
@@ -146,14 +157,18 @@ export const Studio = () => {
         setPast((p) => [...p.slice(-(MAX_HISTORY - 1)), current]);
         return next;
       });
-      markStale();
+      clearExportArtifacts();
       return prevFuture.slice(1);
     });
-  }, [markStale]);
+  }, [clearExportArtifacts]);
 
   const convertMediaItem = useCallback(
-    async (item: MediaItem, targetW: number, targetH: number) => {
-      cancelledIdsRef.current.delete(item.id);
+    async (
+      item: MediaItem,
+      targetW: number,
+      targetH: number,
+      forceTranscode = false,
+    ) => {
       setMedias((prev) =>
         prev.map((m) =>
           m.id === item.id
@@ -163,19 +178,48 @@ export const Studio = () => {
       );
 
       try {
-        const result = await transcodeAndExtractMedia(
+        const result = await ingestMediaInWorker(
+          item.id,
           item.file,
           targetW,
           targetH,
+          decoderConfigRef.current,
           (progress) => {
             setMedias((prev) =>
               prev.map((m) => (m.id === item.id ? { ...m, progress } : m)),
             );
           },
-          () => cancelledIdsRef.current.has(item.id),
+          forceTranscode,
         );
 
-        setDecoderConfig(result.decoderConfig);
+        // If a hardware-encoded clip finishes with a different avcC description than an
+        // earlier direct-path clip, promote the hardware config and re-normalize the direct clip
+        // so cross-clip datamoshing always shares identical SPS/PPS parameters.
+        if (
+          result.mode === "hardware" &&
+          decoderConfigRef.current &&
+          !areDescriptionsEqual(
+            result.decoderConfig.description,
+            decoderConfigRef.current.description,
+          )
+        ) {
+          setDecoderConfig(result.decoderConfig);
+          decoderConfigRef.current = result.decoderConfig;
+          const staleDirect = mediasRef.current.filter(
+            (m) =>
+              m.id !== item.id &&
+              m.status === "ready" &&
+              m.ingestMode === "direct" &&
+              m.width === targetW &&
+              m.height === targetH,
+          );
+          for (const d of staleDirect) {
+            void convertMediaItem(d, targetW, targetH, true);
+          }
+        } else {
+          setDecoderConfig((prev) => prev ?? result.decoderConfig);
+        }
+
         setMedias((prev) =>
           prev.map((m) =>
             m.id === item.id
@@ -185,6 +229,7 @@ export const Studio = () => {
                   thumbnails: result.thumbnails,
                   pkts: result.pkts,
                   keyframeIndices: result.keyframeIndices,
+                  decoderConfig: result.decoderConfig,
                   fps: result.fps,
                   durationSec: result.durationSec,
                   width: targetW,
@@ -192,16 +237,13 @@ export const Studio = () => {
                   status: "ready",
                   progress: 1,
                   error: "",
+                  ingestMs: result.elapsedMs,
+                  ingestMode: result.mode,
                 }
               : m,
           ),
         );
       } catch (err) {
-        if (err instanceof CancelledError) {
-          setMedias((prev) => prev.filter((m) => m.id !== item.id));
-          cancelledIdsRef.current.delete(item.id);
-          return;
-        }
         const message =
           err instanceof Error ? err.message : "Failed to decode video.";
         setMedias((prev) =>
@@ -216,13 +258,14 @@ export const Studio = () => {
     [],
   );
 
+  // Parallel multi-file ingest across Web Workers!
   const handleUploadFiles = useCallback(
-    async (files: FileList | File[]) => {
+    (files: FileList | File[]) => {
       const list = Array.from(files).filter((f) => f.type.startsWith("video/"));
       if (list.length === 0) return;
 
       const created: MediaItem[] = [];
-      const existingNames = new Set(medias.map((m) => m.name));
+      const existingNames = new Set(mediasRef.current.map((m) => m.name));
 
       for (const file of list) {
         let name = file.name;
@@ -241,6 +284,7 @@ export const Studio = () => {
           thumbnails: [],
           pkts: [],
           keyframeIndices: [],
+          decoderConfig: null,
           fps: 30,
           durationSec: 0,
           width: projectWidth,
@@ -252,15 +296,16 @@ export const Studio = () => {
       }
 
       setMedias((prev) => [...prev, ...created]);
-      if (!activeSourceMediaId && created[0]) {
-        setActiveSourceMediaId(created[0].id);
-      }
+      setActiveSourceMediaId((prev) => prev ?? created[0]?.id ?? null);
 
-      for (const item of created) {
-        await convertMediaItem(item, projectWidth, projectHeight);
-      }
+      // Dispatch all files concurrently to the worker pool
+      void Promise.all(
+        created.map((item) =>
+          convertMediaItem(item, projectWidth, projectHeight),
+        ),
+      );
     },
-    [medias, projectWidth, projectHeight, activeSourceMediaId, convertMediaItem],
+    [projectWidth, projectHeight, convertMediaItem],
   );
 
   // Global file drag-and-drop overlay
@@ -282,7 +327,7 @@ export const Studio = () => {
       e.preventDefault();
       setIsDraggingFiles(false);
       if (e.dataTransfer?.files?.length) {
-        void handleUploadFiles(e.dataTransfer.files);
+        handleUploadFiles(e.dataTransfer.files);
       }
     };
 
@@ -298,17 +343,19 @@ export const Studio = () => {
     };
   }, [handleUploadFiles]);
 
-  const handleResizeAll = async () => {
-    for (const media of medias) {
-      if (
-        media.status === "ready" &&
-        (media.width !== projectWidth || media.height !== projectHeight)
-      ) {
-        await convertMediaItem(media, projectWidth, projectHeight);
-      }
-    }
-    markStale();
-  };
+  const handleResizeAll = useCallback(async () => {
+    setDecoderConfig(null);
+    decoderConfigRef.current = null;
+    const toResize = mediasRef.current.filter(
+      (m) =>
+        m.status === "ready" &&
+        (m.width !== projectWidth || m.height !== projectHeight),
+    );
+    await Promise.all(
+      toResize.map((m) => convertMediaItem(m, projectWidth, projectHeight)),
+    );
+    clearExportArtifacts();
+  }, [projectWidth, projectHeight, convertMediaItem, clearExportArtifacts]);
 
   const appendClip = useCallback(
     (
@@ -320,7 +367,7 @@ export const Studio = () => {
         insertAtIndex?: number;
       },
     ) => {
-      const media = medias.find((m) => m.id === mediaId);
+      const media = mediasRef.current.find((m) => m.id === mediaId);
       if (!media || media.status !== "ready" || media.pkts.length === 0) return;
 
       const effect = opts?.effect ?? "copy";
@@ -357,7 +404,7 @@ export const Studio = () => {
       setSelectedClipId(newClip.id);
       setMonitorMode("program");
     },
-    [medias, commitClips],
+    [commitClips],
   );
 
   const updateClip = useCallback(
@@ -370,14 +417,16 @@ export const Studio = () => {
         (prev) =>
           prev.map((c) => {
             if (c.id !== clipId) return c;
-            const media = medias.find((m) => m.id === (patch.mediaId ?? c.mediaId));
+            const media = mediasRef.current.find(
+              (m) => m.id === (patch.mediaId ?? c.mediaId),
+            );
             const merged = { ...c, ...patch };
             return media ? clampClipToMedia(merged, media) : merged;
           }),
         recordHistory,
       );
     },
-    [commitClips, medias],
+    [commitClips],
   );
 
   const reorderClips = useCallback(
@@ -402,26 +451,34 @@ export const Studio = () => {
 
   const moveClipBy = useCallback(
     (clipId: string, dir: -1 | 1) => {
-      const idx = clips.findIndex((c) => c.id === clipId);
-      if (idx === -1) return;
-      reorderClips(idx, idx + dir);
+      commitClips((prev) => {
+        const idx = prev.findIndex((c) => c.id === clipId);
+        const toIdx = idx + dir;
+        if (idx === -1 || toIdx < 0 || toIdx >= prev.length) return prev;
+        const next = [...prev];
+        const [moved] = next.splice(idx, 1);
+        next.splice(toIdx, 0, moved);
+        return next;
+      });
     },
-    [clips, reorderClips],
+    [commitClips],
   );
 
   const duplicateClip = useCallback(
     (clipId: string) => {
-      const idx = clips.findIndex((c) => c.id === clipId);
-      if (idx === -1) return;
-      const copy: TimelineClip = { ...clips[idx], id: makeId() };
+      let createdId: string | null = null;
       commitClips((prev) => {
+        const idx = prev.findIndex((c) => c.id === clipId);
+        if (idx === -1) return prev;
+        const copy: TimelineClip = { ...prev[idx], id: makeId() };
+        createdId = copy.id;
         const next = [...prev];
         next.splice(idx + 1, 0, copy);
         return next;
       });
-      setSelectedClipId(copy.id);
+      if (createdId) setSelectedClipId(createdId);
     },
-    [clips, commitClips],
+    [commitClips],
   );
 
   const deleteClip = useCallback(
@@ -434,12 +491,35 @@ export const Studio = () => {
 
   const deleteMedia = useCallback(
     (mediaId: string) => {
-      cancelledIdsRef.current.add(mediaId);
+      cancelWorkerJob(mediaId);
       setMedias((prev) => prev.filter((m) => m.id !== mediaId));
       commitClips((prev) => prev.filter((c) => c.mediaId !== mediaId));
       setActiveSourceMediaId((prev) => (prev === mediaId ? null : prev));
     },
     [commitClips],
+  );
+
+  const cancelConversion = useCallback((mediaId: string) => {
+    cancelWorkerJob(mediaId);
+    setMedias((prev) => prev.filter((m) => m.id !== mediaId));
+  }, []);
+
+  const retryConversion = useCallback(
+    (mediaId: string) => {
+      const item = mediasRef.current.find((m) => m.id === mediaId);
+      if (item) void convertMediaItem(item, projectWidth, projectHeight);
+    },
+    [convertMediaItem, projectWidth, projectHeight],
+  );
+
+  const handleSelectSourceMedia = useCallback((id: string) => {
+    setActiveSourceMediaId(id);
+    setMonitorMode("source");
+  }, []);
+
+  const handleAddClipToTimeline = useCallback(
+    (id: string) => appendClip(id),
+    [appendClip],
   );
 
   // Active packet at playhead for Split & Bloom Here
@@ -461,8 +541,6 @@ export const Studio = () => {
     if (!activePacket || !activeClipLayout || !canSplit) return;
     const splitSourceFrame = activePacket.sourceFrame;
     const orig = activeClipLayout.clip;
-    const idx = clips.findIndex((c) => c.id === orig.id);
-    if (idx === -1) return;
 
     const leftClip: TimelineClip = {
       ...orig,
@@ -476,12 +554,14 @@ export const Studio = () => {
     };
 
     commitClips((prev) => {
+      const idx = prev.findIndex((c) => c.id === orig.id);
+      if (idx === -1) return prev;
       const next = [...prev];
       next.splice(idx, 1, leftClip, rightClip);
       return next;
     });
     setSelectedClipId(rightClip.id);
-  }, [activePacket, activeClipLayout, canSplit, clips, commitClips]);
+  }, [activePacket, activeClipLayout, canSplit, commitClips]);
 
   const canInsertBloom = Boolean(activePacket && activeClipLayout);
 
@@ -494,9 +574,6 @@ export const Studio = () => {
         : activePacket.sourceFrame;
 
     const orig = activeClipLayout.clip;
-    const idx = clips.findIndex((c) => c.id === orig.id);
-    if (idx === -1) return;
-
     const bloomClip: TimelineClip = {
       id: makeId(),
       mediaId: media.id,
@@ -509,99 +586,91 @@ export const Studio = () => {
       keepKeys: false,
     };
 
-    // If splitting mid-copy clip, insert the bloom right between left and right halves
-    if (
-      orig.effect === "copy" &&
-      orig.repeat === 1 &&
-      activePacket.sourceFrame > orig.from &&
-      activePacket.sourceFrame < orig.to
-    ) {
-      const left: TimelineClip = { ...orig, to: activePacket.sourceFrame };
-      const right: TimelineClip = {
-        ...orig,
-        id: makeId(),
-        from: activePacket.sourceFrame,
-        keepKeys: false,
-      };
-      commitClips((prev) => {
-        const next = [...prev];
+    commitClips((prev) => {
+      const idx = prev.findIndex((c) => c.id === orig.id);
+      if (idx === -1) return prev;
+      const next = [...prev];
+      if (
+        orig.effect === "copy" &&
+        orig.repeat === 1 &&
+        activePacket.sourceFrame > orig.from &&
+        activePacket.sourceFrame < orig.to
+      ) {
+        const left: TimelineClip = { ...orig, to: activePacket.sourceFrame };
+        const right: TimelineClip = {
+          ...orig,
+          id: makeId(),
+          from: activePacket.sourceFrame,
+          keepKeys: false,
+        };
         next.splice(idx, 1, left, bloomClip, right);
-        return next;
-      });
-    } else {
-      commitClips((prev) => {
-        const next = [...prev];
+      } else {
         next.splice(idx + 1, 0, bloomClip);
-        return next;
-      });
-    }
+      }
+      return next;
+    });
     setSelectedClipId(bloomClip.id);
-  }, [activePacket, activeClipLayout, clips, commitClips]);
+  }, [activePacket, activeClipLayout, commitClips]);
 
-  // Render (remux) mosh MP4
-  const handleRender = useCallback(async (): Promise<string | null> => {
-    if (!decoderConfig || plan.totalFrames === 0) return null;
-    setIsRendering(true);
-    setRenderProgress(0);
-    setRenderError("");
+  // Active decoder config: prefer first clip's config, fallback to project config
+  const activeDecoderConfig =
+    plan.clips[0]?.media.decoderConfig ?? decoderConfig;
+
+  // Instant Worker Remux for raw MP4 download
+  const handleRemux = useCallback(async (): Promise<string | null> => {
+    if (!activeDecoderConfig || plan.totalFrames === 0) return null;
+    setIsRemuxing(true);
+    setExportError("");
     try {
-      const url = await remuxMoshToMp4(plan, decoderConfig, setRenderProgress);
-      setRenderedUrl((prev) => {
+      const res = await remuxPlanInWorker(plan, activeDecoderConfig);
+      setRemuxUrl((prev) => {
         if (prev) URL.revokeObjectURL(prev);
-        return url;
+        return res.url;
       });
-      setIsRenderStale(false);
-      setMonitorMode("program");
-      setIsRendering(false);
-      return url;
+      setRemuxMs(res.elapsedMs);
+      setIsRemuxing(false);
+      return res.url;
     } catch (err) {
-      setRenderError(
-        err instanceof Error ? err.message : "Failed to render datamosh.",
+      setExportError(
+        err instanceof Error ? err.message : "Failed to assemble MP4.",
       );
-      setIsRendering(false);
+      setIsRemuxing(false);
       return null;
     }
-  }, [decoderConfig, plan]);
+  }, [activeDecoderConfig, plan]);
 
+  // Direct Worker Hardware Bake (no intermediate MP4 roundtrip!)
   const handleBake = useCallback(
-    async (codec: VideoCodec) => {
-      setRenderError("");
-      let sourceUrl = renderedUrl;
-      if (!sourceUrl || isRenderStale) {
-        const fresh = await handleRender();
-        if (!fresh) return;
-        sourceUrl = fresh;
-      }
+    async (codec: ExportVideoCodec) => {
+      if (!activeDecoderConfig || plan.totalFrames === 0) return;
       setIsBaking(true);
       setBakeProgress(0);
+      setExportError("");
       try {
-        const outUrl = await bakeMoshVideo(
-          sourceUrl,
+        const res = await bakePlanInWorker(
+          plan,
+          activeDecoderConfig,
           projectWidth,
           projectHeight,
           codec,
-          plan.totalFrames,
           setBakeProgress,
         );
-        setBakedUrl(outUrl);
+        setBakedUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return res.url;
+        });
+        setBakeMs(res.elapsedMs);
       } catch (err) {
-        setRenderError(
+        setExportError(
           err instanceof Error
             ? err.message
-            : "Re-encode failed. Try AVC codec.",
+            : "Bake failed. Try AVC output codec.",
         );
       } finally {
         setIsBaking(false);
       }
     },
-    [
-      renderedUrl,
-      isRenderStale,
-      handleRender,
-      projectWidth,
-      projectHeight,
-      plan.totalFrames,
-    ],
+    [activeDecoderConfig, plan, projectWidth, projectHeight],
   );
 
   // Global NLE keyboard shortcuts
@@ -708,6 +777,38 @@ export const Studio = () => {
       (p) => p.width === projectWidth && p.height === projectHeight,
     )?.label ?? "custom";
 
+  const handleInsertSourceClip = useCallback(
+    (mediaId: string, from: number, to: number, effect: "copy" | "glide") =>
+      appendClip(mediaId, { from, to, effect }),
+    [appendClip],
+  );
+
+  const handleSelectTimelineClip = useCallback((id: string) => {
+    setSelectedClipId(id);
+    setDrawerTab("inspector");
+  }, []);
+
+  const handleTimelinePlayhead = useCallback((frame: number) => {
+    setMonitorMode("program");
+    setPlayheadFrame(frame);
+  }, []);
+
+  const handleDropMediaOnTimeline = useCallback(
+    (mediaId: string, idx?: number) =>
+      appendClip(mediaId, { insertAtIndex: idx }),
+    [appendClip],
+  );
+
+  const handleDuplicateSelected = useCallback(() => {
+    if (selectedClipId) duplicateClip(selectedClipId);
+  }, [selectedClipId, duplicateClip]);
+
+  const handleDeleteSelected = useCallback(() => {
+    if (selectedClipId) deleteClip(selectedClipId);
+  }, [selectedClipId, deleteClip]);
+  const handleCloseExport = useCallback(() => setExportOpen(false), []);
+  const handleCloseShortcuts = useCallback(() => setShortcutsOpen(false), []);
+
   return (
     <div className="nle-shell">
       {/* Top NLE Header Bar */}
@@ -744,7 +845,7 @@ export const Studio = () => {
               if (preset) {
                 setProjectWidth(preset.width);
                 setProjectHeight(preset.height);
-                markStale();
+                clearExportArtifacts();
               }
             }}
           >
@@ -766,7 +867,7 @@ export const Studio = () => {
             onClick={() => {
               setProjectWidth(projectHeight);
               setProjectHeight(projectWidth);
-              markStale();
+              clearExportArtifacts();
             }}
             aria-label="Swap portrait and landscape orientation"
             title="Flip orientation (portrait / landscape)"
@@ -811,28 +912,8 @@ export const Studio = () => {
 
           <button
             type="button"
-            className="nle-btn nle-btn-sm"
-            disabled={
-              isRendering || plan.totalFrames === 0 || hasMismatch || !decoderConfig
-            }
-            onClick={() => {
-              void handleRender();
-            }}
-          >
-            <RenderIcon size={14} />
-            <span>
-              {isRendering
-                ? `${Math.round(renderProgress * 100)}%`
-                : isRenderStale
-                  ? "Render"
-                  : "Rendered"}
-            </span>
-          </button>
-
-          <button
-            type="button"
             className="nle-btn nle-btn-sm nle-btn-primary"
-            disabled={plan.totalFrames === 0 || hasMismatch}
+            disabled={plan.totalFrames === 0 || hasMismatch || !activeDecoderConfig}
             onClick={() => setExportOpen(true)}
           >
             <DownloadIcon size={14} />
@@ -843,7 +924,6 @@ export const Studio = () => {
 
       {/* Main NLE Workspace */}
       <main className="nle-workspace">
-        {/* Tablet/mobile switcher for Media Bin vs Inspector */}
         <div
           className="nle-drawer-tabs"
           role="tablist"
@@ -878,48 +958,26 @@ export const Studio = () => {
             projectHeight={projectHeight}
             activeSourceMediaId={activeSourceMediaId}
             fileInputRef={fileInputRef}
-            onUploadFiles={(f) => {
-              void handleUploadFiles(f);
-            }}
-            onSelectSourceMedia={(id) => {
-              setActiveSourceMediaId(id);
-              setMonitorMode("source");
-            }}
-            onAddClipToTimeline={(id) => appendClip(id)}
+            onUploadFiles={handleUploadFiles}
+            onSelectSourceMedia={handleSelectSourceMedia}
+            onAddClipToTimeline={handleAddClipToTimeline}
             onDeleteMedia={deleteMedia}
-            onCancelConversion={(id) => {
-              cancelledIdsRef.current.add(id);
-            }}
-            onRetryConversion={(id) => {
-              const item = medias.find((m) => m.id === id);
-              if (item) void convertMediaItem(item, projectWidth, projectHeight);
-            }}
-            onResizeAll={() => {
-              void handleResizeAll();
-            }}
+            onCancelConversion={cancelConversion}
+            onRetryConversion={retryConversion}
+            onResizeAll={handleResizeAll}
           />
 
           <Monitor
             mode={monitorMode}
             onModeChange={setMonitorMode}
             plan={plan}
-            medias={medias}
+            decoderConfig={activeDecoderConfig}
             playheadFrame={playheadFrame}
             onPlayheadChange={setPlayheadFrame}
-            renderedUrl={renderedUrl}
-            isRenderStale={isRenderStale}
-            isRendering={isRendering}
-            renderProgress={renderProgress}
-            renderError={renderError}
-            onRender={() => {
-              void handleRender();
-            }}
             sourceMedia={sourceMedia}
             projectWidth={projectWidth}
             projectHeight={projectHeight}
-            onInsertSourceClip={(mediaId, from, to, effect) =>
-              appendClip(mediaId, { from, to, effect })
-            }
+            onInsertSourceClip={handleInsertSourceClip}
           />
 
           <Inspector
@@ -944,58 +1002,50 @@ export const Studio = () => {
           selectedClipId={selectedClipId}
           canSplit={canSplit}
           canInsertBloom={canInsertBloom}
-          onSelectClip={(id) => {
-            setSelectedClipId(id);
-            setDrawerTab("inspector");
-          }}
-          onPlayheadChange={(frame) => {
-            setMonitorMode("program");
-            setPlayheadFrame(frame);
-          }}
+          onSelectClip={handleSelectTimelineClip}
+          onPlayheadChange={handleTimelinePlayhead}
           onUpdateClip={updateClip}
           onBeginTrim={recordHistorySnapshot}
           onReorderClips={reorderClips}
-          onDropMedia={(mediaId, idx) =>
-            appendClip(mediaId, { insertAtIndex: idx })
-          }
+          onDropMedia={handleDropMediaOnTimeline}
           onSplitAtPlayhead={splitAtPlayhead}
           onInsertBloomAtPlayhead={insertBloomAtPlayhead}
-          onDuplicateSelected={() => {
-            if (selectedClipId) duplicateClip(selectedClipId);
-          }}
-          onDeleteSelected={() => {
-            if (selectedClipId) deleteClip(selectedClipId);
-          }}
+          onDuplicateSelected={handleDuplicateSelected}
+          onDeleteSelected={handleDeleteSelected}
         />
       </main>
 
       <ExportModal
         open={exportOpen}
-        onClose={() => setExportOpen(false)}
+        onClose={handleCloseExport}
         plan={plan}
         projectWidth={projectWidth}
         projectHeight={projectHeight}
-        renderedUrl={renderedUrl}
-        isRenderStale={isRenderStale}
-        isRendering={isRendering}
+        remuxUrl={remuxUrl}
+        remuxMs={remuxMs}
+        isRemuxing={isRemuxing}
         isBaking={isBaking}
         bakeProgress={bakeProgress}
         bakedUrl={bakedUrl}
-        exportError={renderError}
-        onRender={handleRender}
+        bakeMs={bakeMs}
+        exportError={exportError}
+        onRemux={handleRemux}
         onBake={handleBake}
       />
 
       <ShortcutsModal
         open={shortcutsOpen}
-        onClose={() => setShortcutsOpen(false)}
+        onClose={handleCloseShortcuts}
       />
 
       {isDraggingFiles && (
         <div className="nle-drop-overlay" aria-hidden="true">
           <div className="nle-drop-box">
             <strong>Drop videos to import</strong>
-            <span>Clips will convert to baseline H.264 locally in your browser.</span>
+            <span>
+              Multiple files encode in parallel using Web Workers and hardware
+              WebCodecs.
+            </span>
           </div>
         </div>
       )}

@@ -1,8 +1,24 @@
-import { EncodedPacket } from "mediabunny";
+export type MoshPacket = {
+  readonly data: Uint8Array;
+  readonly type: "key" | "delta";
+  readonly timestamp: number;
+  readonly duration: number;
+};
+
+export type ExportVideoCodec = "avc" | "hevc" | "vp9" | "av1";
+
+export const EXPORT_VIDEO_CODECS: ExportVideoCodec[] = [
+  "avc",
+  "hevc",
+  "vp9",
+  "av1",
+];
 
 export type ClipEffect = "copy" | "glide" | "stretch";
 
 export type MediaStatus = "converting" | "ready" | "error";
+
+export type IngestMode = "direct" | "hardware" | "cached";
 
 export type MediaItem = {
   id: string;
@@ -11,8 +27,9 @@ export type MediaItem = {
   url: string;
   poster: string;
   thumbnails: string[];
-  pkts: EncodedPacket[];
+  pkts: MoshPacket[];
   keyframeIndices: number[];
+  decoderConfig: VideoDecoderConfig | null;
   fps: number;
   durationSec: number;
   width: number;
@@ -20,6 +37,8 @@ export type MediaItem = {
   status: MediaStatus;
   progress: number;
   error: string;
+  ingestMs?: number;
+  ingestMode?: IngestMode;
 };
 
 export type TimelineClip = {
@@ -38,7 +57,7 @@ export type CompiledPacketRef = {
   clipId: string;
   mediaId: string;
   sourceFrame: number;
-  pkt: EncodedPacket;
+  pkt: MoshPacket;
   outputFrame: number;
   outputTimestamp: number;
   outputDuration: number;
@@ -61,8 +80,10 @@ export type ClipLayout = {
 };
 
 export type SequencePlan = {
+  version: number;
   clips: ClipLayout[];
   packets: CompiledPacketRef[];
+  prevKeyIndex: Int32Array;
   totalFrames: number;
   totalDurationSec: number;
   fps: number;

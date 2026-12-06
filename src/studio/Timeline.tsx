@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { memo, useCallback, useRef, useState } from "react";
 
 import { formatSeconds, formatTimecode } from "./engine";
 import {
@@ -9,7 +9,7 @@ import {
   ZoomInIcon,
   ZoomOutIcon,
 } from "./Icons";
-import { ClipLayout, SequencePlan, TimelineClip } from "./types";
+import type { ClipLayout, SequencePlan, TimelineClip } from "./types";
 
 type TimelineProps = {
   plan: SequencePlan;
@@ -44,6 +44,280 @@ type TrimDragState = {
   effect: TimelineClip["effect"];
 };
 
+type TimelineTracksProps = {
+  plan: SequencePlan;
+  pxPerFrame: number;
+  contentFrames: number;
+  selectedClipId: string | null;
+  dragOverIndex: number | null;
+  draggingClipIndex: number | null;
+  onSetDragOverIndex: (idx: number | null) => void;
+  onSetDraggingClipIndex: (idx: number | null) => void;
+  onSelectAndScrub: (clipId: string, clientX: number) => void;
+  onToggleSeam: (clipId: string, keepKeys: boolean) => void;
+  onStartTrim: (
+    e: React.PointerEvent<HTMLButtonElement>,
+    item: ClipLayout,
+    edge: "left" | "right",
+  ) => void;
+  onMoveTrim: (e: React.PointerEvent<HTMLButtonElement>) => void;
+  onEndTrim: (e: React.PointerEvent<HTMLButtonElement>) => void;
+  onReorderClips: (fromIndex: number, toIndex: number) => void;
+  onDropMedia: (mediaId: string, insertAtIndex?: number) => void;
+};
+
+/**
+ * Memoized clip & packet track surface: NEVER re-renders on 60fps playhead ticks!
+ */
+const TimelineTracks = memo(function TimelineTracks({
+  plan,
+  pxPerFrame,
+  contentFrames,
+  selectedClipId,
+  dragOverIndex,
+  draggingClipIndex,
+  onSetDragOverIndex,
+  onSetDraggingClipIndex,
+  onSelectAndScrub,
+  onToggleSeam,
+  onStartTrim,
+  onMoveTrim,
+  onEndTrim,
+  onReorderClips,
+  onDropMedia,
+}: TimelineTracksProps) {
+  const tickStep =
+    pxPerFrame >= 8 ? 10 : pxPerFrame >= 4 ? 15 : pxPerFrame >= 2 ? 30 : 60;
+  const ticks: number[] = [];
+  for (let f = 0; f <= contentFrames; f += tickStep) {
+    ticks.push(f);
+  }
+
+  return (
+    <>
+      <div className="nle-ruler-ticks" aria-hidden="true">
+        {ticks.map((f) => (
+          <div
+            key={f}
+            className="nle-tick"
+            style={{ left: `${f * pxPerFrame}px` }}
+          >
+            <span className="nle-tick-label nle-mono">
+              {formatTimecode(f, plan.fps)}
+            </span>
+          </div>
+        ))}
+      </div>
+
+      {/* V1 Video Track */}
+      <div className="nle-lane nle-lane-v1">
+        {plan.clips.length === 0 ? (
+          <div className="nle-lane-empty">
+            Drop imported clips here or click + in the Media Bin to build a
+            sequence.
+          </div>
+        ) : (
+          plan.clips.map((item, idx) => {
+            const leftPx = item.startFrame * pxPerFrame;
+            const widthPx = Math.max(28, item.outputFrames * pxPerFrame);
+            const isSelected = item.clip.id === selectedClipId;
+            const isMoshCut = idx > 0 && !item.clip.keepKeys;
+            const thumbCount = Math.max(
+              1,
+              Math.min(8, Math.floor(widthPx / 64)),
+            );
+            const thumbs = item.media.thumbnails;
+
+            return (
+              <div
+                key={item.clip.id}
+                className={`nle-clip-block effect-${item.clip.effect}${
+                  isSelected ? " is-selected" : ""
+                }${isMoshCut ? " is-mosh-entry" : ""}${
+                  dragOverIndex === idx ? " is-drop-target" : ""
+                }`}
+                style={{
+                  left: `${leftPx}px`,
+                  width: `${widthPx}px`,
+                }}
+                draggable
+                onDragStart={(e) => {
+                  onSetDraggingClipIndex(idx);
+                  e.dataTransfer.setData(
+                    "application/x-supermosh-clip",
+                    String(idx),
+                  );
+                  e.dataTransfer.effectAllowed = "move";
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  onSetDragOverIndex(idx);
+                }}
+                onDragLeave={() => {
+                  if (dragOverIndex === idx) onSetDragOverIndex(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const fromStr = e.dataTransfer.getData(
+                    "application/x-supermosh-clip",
+                  );
+                  const mediaId = e.dataTransfer.getData(
+                    "application/x-supermosh-media",
+                  );
+                  if (fromStr !== "") {
+                    const fromIdx = Number(fromStr);
+                    if (!isNaN(fromIdx) && fromIdx !== idx) {
+                      onReorderClips(fromIdx, idx);
+                    }
+                  } else if (mediaId) {
+                    onDropMedia(mediaId, idx);
+                  }
+                  onSetDragOverIndex(null);
+                  onSetDraggingClipIndex(null);
+                }}
+                onDragEnd={() => {
+                  onSetDragOverIndex(null);
+                  onSetDraggingClipIndex(null);
+                }}
+                data-dragging={draggingClipIndex === idx ? "true" : undefined}
+              >
+                {idx > 0 && (
+                  <button
+                    type="button"
+                    className={`nle-seam-toggle ${
+                      item.clip.keepKeys ? "is-cut" : "is-mosh"
+                    }`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleSeam(item.clip.id, !item.clip.keepKeys);
+                    }}
+                    title={
+                      item.clip.keepKeys
+                        ? "Clean cut (I-frames kept). Click to strip I-frames and datamosh."
+                        : "Mosh seam (I-frames stripped). Click to restore clean cut."
+                    }
+                    aria-label={
+                      item.clip.keepKeys
+                        ? `Toggle seam before ${item.media.name} to mosh`
+                        : `Toggle seam before ${item.media.name} to clean cut`
+                    }
+                  >
+                    {item.clip.keepKeys ? "CUT" : "MOSH"}
+                  </button>
+                )}
+
+                {thumbs.length > 0 && (
+                  <div className="nle-filmstrip" aria-hidden="true">
+                    {Array.from({ length: thumbCount }, (_, tIdx) => {
+                      const srcIdx = Math.min(
+                        thumbs.length - 1,
+                        Math.floor(
+                          (tIdx / Math.max(1, thumbCount)) * thumbs.length,
+                        ),
+                      );
+                      return (
+                        <img
+                          key={tIdx}
+                          src={thumbs[srcIdx]}
+                          alt=""
+                          width={64}
+                          height={36}
+                          className="nle-filmstrip-frame"
+                        />
+                      );
+                    })}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  className="nle-clip-body"
+                  onClick={(e) => onSelectAndScrub(item.clip.id, e.clientX)}
+                  aria-pressed={isSelected}
+                >
+                  <span className="nle-clip-title">{item.media.name}</span>
+                  <span className="nle-clip-tags nle-mono">
+                    {item.clip.effect === "glide" && (
+                      <span className="nle-clip-badge is-bloom">
+                        BLOOM f{item.clip.from}
+                      </span>
+                    )}
+                    {item.clip.effect === "stretch" && (
+                      <span className="nle-clip-badge is-stretch">
+                        {item.clip.rate}x
+                      </span>
+                    )}
+                    {item.clip.repeat > 1 && (
+                      <span className="nle-clip-badge">
+                        x{item.clip.repeat}
+                      </span>
+                    )}
+                    <span className="nle-clip-frames">{item.outputFrames}f</span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  className="nle-trim-handle nle-trim-left"
+                  aria-label={`Trim start of ${item.media.name}`}
+                  onPointerDown={(e) => onStartTrim(e, item, "left")}
+                  onPointerMove={onMoveTrim}
+                  onPointerUp={onEndTrim}
+                  onPointerCancel={onEndTrim}
+                />
+                <button
+                  type="button"
+                  className="nle-trim-handle nle-trim-right"
+                  aria-label={`Trim end of ${item.media.name}`}
+                  onPointerDown={(e) => onStartTrim(e, item, "right")}
+                  onPointerMove={onMoveTrim}
+                  onPointerUp={onEndTrim}
+                  onPointerCancel={onEndTrim}
+                />
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      {/* PKT H.264 Packet Ribbon */}
+      <div className="nle-lane nle-lane-pkt" aria-hidden="true">
+        {plan.clips.map((item) => {
+          const leftPx = item.startFrame * pxPerFrame;
+          const widthPx = Math.max(8, item.outputFrames * pxPerFrame);
+          return (
+            <div
+              key={item.clip.id}
+              className={`nle-pkt-span${
+                item.clip.effect === "glide" ? " is-bloom-span" : ""
+              }`}
+              style={{ left: `${leftPx}px`, width: `${widthPx}px` }}
+            >
+              {item.keptKeyframeOffsets.map((offset, kIdx) => (
+                <span
+                  key={`k-${kIdx}`}
+                  className="nle-pkt-marker is-kept"
+                  style={{ left: `${offset * pxPerFrame}px` }}
+                  title="Active I-frame (Keyframe)"
+                />
+              ))}
+              {item.strippedKeyframeOffsets.map((offset, sIdx) => (
+                <span
+                  key={`s-${sIdx}`}
+                  className="nle-pkt-marker is-stripped"
+                  style={{ left: `${offset * pxPerFrame}px` }}
+                  title="Stripped I-frame (Mosh bleed point)"
+                />
+              ))}
+            </div>
+          );
+        })}
+      </div>
+    </>
+  );
+});
+
 export const Timeline = ({
   plan,
   playheadFrame,
@@ -70,18 +344,25 @@ export const Timeline = ({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const trackAreaRef = useRef<HTMLDivElement | null>(null);
   const trimRef = useRef<TrimDragState | null>(null);
+  const pxPerFrameRef = useRef(pxPerFrame);
+  pxPerFrameRef.current = pxPerFrame;
+  const totalFramesRef = useRef(plan.totalFrames);
+  totalFramesRef.current = plan.totalFrames;
 
   const contentFrames = Math.max(plan.totalFrames + 30, 120);
   const trackWidth = Math.max(600, contentFrames * pxPerFrame);
 
-  const clientXToFrame = (clientX: number): number => {
+  const clientXToFrame = useCallback((clientX: number): number => {
     const el = trackAreaRef.current;
     if (!el) return 0;
     const rect = el.getBoundingClientRect();
     const x = Math.max(0, clientX - rect.left);
-    const rawFrame = Math.round(x / pxPerFrame);
-    return Math.max(0, Math.min(Math.max(0, plan.totalFrames - 1), rawFrame));
-  };
+    const rawFrame = Math.round(x / pxPerFrameRef.current);
+    return Math.max(
+      0,
+      Math.min(Math.max(0, totalFramesRef.current - 1), rawFrame),
+    );
+  }, []);
 
   const handleRulerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
@@ -94,65 +375,88 @@ export const Timeline = ({
     onPlayheadChange(clientXToFrame(e.clientX));
   };
 
-  const startTrim = (
-    e: React.PointerEvent<HTMLButtonElement>,
-    item: ClipLayout,
-    edge: "left" | "right",
-  ) => {
-    e.stopPropagation();
-    e.preventDefault();
-    onBeginTrim();
-    onSelectClip(item.clip.id);
-    e.currentTarget.setPointerCapture(e.pointerId);
-    trimRef.current = {
-      clipId: item.clip.id,
-      edge,
-      startX: e.clientX,
-      origFrom: item.clip.from,
-      origTo: item.clip.to,
-      origDuration: item.clip.duration,
-      maxFrames: item.media.pkts.length,
-      effect: item.clip.effect,
-    };
-  };
+  const startTrim = useCallback(
+    (
+      e: React.PointerEvent<HTMLButtonElement>,
+      item: ClipLayout,
+      edge: "left" | "right",
+    ) => {
+      e.stopPropagation();
+      e.preventDefault();
+      onBeginTrim();
+      onSelectClip(item.clip.id);
+      e.currentTarget.setPointerCapture(e.pointerId);
+      trimRef.current = {
+        clipId: item.clip.id,
+        edge,
+        startX: e.clientX,
+        origFrom: item.clip.from,
+        origTo: item.clip.to,
+        origDuration: item.clip.duration,
+        maxFrames: item.media.pkts.length,
+        effect: item.clip.effect,
+      };
+    },
+    [onBeginTrim, onSelectClip],
+  );
 
-  const moveTrim = (e: React.PointerEvent<HTMLButtonElement>) => {
-    const state = trimRef.current;
-    if (!state || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
-    const deltaFrames = Math.round((e.clientX - state.startX) / pxPerFrame);
-    if (state.effect === "glide") {
-      const nextDuration = Math.max(
-        5,
-        Math.min(
-          600,
-          state.origDuration +
-            (state.edge === "right" ? deltaFrames : -deltaFrames),
-        ),
+  const moveTrim = useCallback(
+    (e: React.PointerEvent<HTMLButtonElement>) => {
+      const state = trimRef.current;
+      if (!state || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
+      const deltaFrames = Math.round(
+        (e.clientX - state.startX) / pxPerFrameRef.current,
       );
-      onUpdateClip(state.clipId, { duration: nextDuration }, false);
-    } else if (state.edge === "left") {
-      const nextFrom = Math.max(
-        0,
-        Math.min(state.origTo - 1, state.origFrom + deltaFrames),
-      );
-      onUpdateClip(state.clipId, { from: nextFrom }, false);
-    } else {
-      const nextTo = Math.max(
-        state.origFrom + 1,
-        Math.min(state.maxFrames, state.origTo + deltaFrames),
-      );
-      onUpdateClip(state.clipId, { to: nextTo }, false);
-    }
-  };
+      if (state.effect === "glide") {
+        const nextDuration = Math.max(
+          5,
+          Math.min(
+            600,
+            state.origDuration +
+              (state.edge === "right" ? deltaFrames : -deltaFrames),
+          ),
+        );
+        onUpdateClip(state.clipId, { duration: nextDuration }, false);
+      } else if (state.edge === "left") {
+        const nextFrom = Math.max(
+          0,
+          Math.min(state.origTo - 1, state.origFrom + deltaFrames),
+        );
+        onUpdateClip(state.clipId, { from: nextFrom }, false);
+      } else {
+        const nextTo = Math.max(
+          state.origFrom + 1,
+          Math.min(state.maxFrames, state.origTo + deltaFrames),
+        );
+        onUpdateClip(state.clipId, { to: nextTo }, false);
+      }
+    },
+    [onUpdateClip],
+  );
 
-  const endTrim = (e: React.PointerEvent<HTMLButtonElement>) => {
+  const endTrim = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
     const state = trimRef.current;
     if (!state) return;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
     trimRef.current = null;
-  };
+  }, []);
+
+  const handleSelectAndScrub = useCallback(
+    (id: string, clientX: number) => {
+      onSelectClip(id);
+      onPlayheadChange(clientXToFrame(clientX));
+    },
+    [onSelectClip, onPlayheadChange, clientXToFrame],
+  );
+
+  const handleToggleSeam = useCallback(
+    (clipId: string, keepKeys: boolean) => {
+      onUpdateClip(clipId, { keepKeys });
+    },
+    [onUpdateClip],
+  );
 
   const fitToView = () => {
     const containerW = scrollRef.current?.clientWidth ?? 800;
@@ -162,17 +466,8 @@ export const Timeline = ({
     setPxPerFrame(Number(ideal.toFixed(2)));
   };
 
-  // Ruler tick spacing adapts to zoom
-  const tickStep =
-    pxPerFrame >= 8 ? 10 : pxPerFrame >= 4 ? 15 : pxPerFrame >= 2 ? 30 : 60;
-  const ticks: number[] = [];
-  for (let f = 0; f <= contentFrames; f += tickStep) {
-    ticks.push(f);
-  }
-
   return (
     <section className="nle-panel nle-timeline" aria-label="Sequence timeline">
-      {/* Timeline toolbar */}
       <div className="nle-timeline-toolbar">
         <div className="nle-tl-tools">
           <button
@@ -226,7 +521,9 @@ export const Timeline = ({
           <button
             type="button"
             className="nle-icon-btn"
-            onClick={() => setPxPerFrame((z) => Math.max(1, Number((z * 0.75).toFixed(2))))}
+            onClick={() =>
+              setPxPerFrame((z) => Math.max(1, Number((z * 0.75).toFixed(2))))
+            }
             aria-label="Zoom out timeline"
           >
             <ZoomOutIcon size={14} />
@@ -246,7 +543,9 @@ export const Timeline = ({
           <button
             type="button"
             className="nle-icon-btn"
-            onClick={() => setPxPerFrame((z) => Math.min(16, Number((z * 1.35).toFixed(2))))}
+            onClick={() =>
+              setPxPerFrame((z) => Math.min(16, Number((z * 1.35).toFixed(2))))
+            }
             aria-label="Zoom in timeline"
           >
             <ZoomInIcon size={14} />
@@ -262,10 +561,8 @@ export const Timeline = ({
         </div>
       </div>
 
-      {/* Scrollable track canvas */}
       <div className="nle-timeline-scroll" ref={scrollRef}>
         <div className="nle-timeline-grid">
-          {/* Track labels column */}
           <div className="nle-track-headers" aria-hidden="true">
             <div className="nle-track-header nle-ruler-corner nle-mono">TC</div>
             <div className="nle-track-header nle-v1-header">
@@ -278,7 +575,6 @@ export const Timeline = ({
             </div>
           </div>
 
-          {/* Horizontal ruler + tracks */}
           <div
             className="nle-tracks-stage"
             ref={trackAreaRef}
@@ -303,7 +599,7 @@ export const Timeline = ({
               setDraggingClipIndex(null);
             }}
           >
-            {/* Ruler */}
+            {/* Interactive Ruler Hitbox */}
             <div
               className="nle-ruler"
               role="slider"
@@ -318,7 +614,10 @@ export const Timeline = ({
                 if (e.key === "ArrowRight") {
                   e.preventDefault();
                   onPlayheadChange(
-                    Math.min(Math.max(0, plan.totalFrames - 1), playheadFrame + (e.shiftKey ? 10 : 1)),
+                    Math.min(
+                      Math.max(0, plan.totalFrames - 1),
+                      playheadFrame + (e.shiftKey ? 10 : 1),
+                    ),
                   );
                 } else if (e.key === "ArrowLeft") {
                   e.preventDefault();
@@ -327,236 +626,32 @@ export const Timeline = ({
                   );
                 }
               }}
-            >
-              {ticks.map((f) => (
-                <div
-                  key={f}
-                  className="nle-tick"
-                  style={{ left: `${f * pxPerFrame}px` }}
-                >
-                  <span className="nle-tick-label nle-mono">
-                    {formatTimecode(f, plan.fps)}
-                  </span>
-                </div>
-              ))}
-            </div>
+            />
 
-            {/* V1 Video Track */}
-            <div className="nle-lane nle-lane-v1">
-              {plan.clips.length === 0 ? (
-                <div className="nle-lane-empty">
-                  Drop imported clips here or click + in the Media Bin to build
-                  a sequence.
-                </div>
-              ) : (
-                plan.clips.map((item, idx) => {
-                  const leftPx = item.startFrame * pxPerFrame;
-                  const widthPx = Math.max(28, item.outputFrames * pxPerFrame);
-                  const isSelected = item.clip.id === selectedClipId;
-                  const isMoshCut = idx > 0 && !item.clip.keepKeys;
-                  const thumbCount = Math.max(1, Math.min(8, Math.floor(widthPx / 64)));
-                  const thumbs = item.media.thumbnails;
+            <TimelineTracks
+              plan={plan}
+              pxPerFrame={pxPerFrame}
+              contentFrames={contentFrames}
+              selectedClipId={selectedClipId}
+              dragOverIndex={dragOverIndex}
+              draggingClipIndex={draggingClipIndex}
+              onSetDragOverIndex={setDragOverIndex}
+              onSetDraggingClipIndex={setDraggingClipIndex}
+              onSelectAndScrub={handleSelectAndScrub}
+              onToggleSeam={handleToggleSeam}
+              onStartTrim={startTrim}
+              onMoveTrim={moveTrim}
+              onEndTrim={endTrim}
+              onReorderClips={onReorderClips}
+              onDropMedia={onDropMedia}
+            />
 
-                  return (
-                    <div
-                      key={item.clip.id}
-                      className={`nle-clip-block effect-${item.clip.effect}${
-                        isSelected ? " is-selected" : ""
-                      }${isMoshCut ? " is-mosh-entry" : ""}${
-                        dragOverIndex === idx ? " is-drop-target" : ""
-                      }`}
-                      style={{
-                        left: `${leftPx}px`,
-                        width: `${widthPx}px`,
-                      }}
-                      draggable
-                      onDragStart={(e) => {
-                        setDraggingClipIndex(idx);
-                        e.dataTransfer.setData(
-                          "application/x-supermosh-clip",
-                          String(idx),
-                        );
-                        e.dataTransfer.effectAllowed = "move";
-                      }}
-                      onDragOver={(e) => {
-                        e.preventDefault();
-                        setDragOverIndex(idx);
-                      }}
-                      onDragLeave={() => {
-                        if (dragOverIndex === idx) setDragOverIndex(null);
-                      }}
-                      onDrop={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        const fromStr = e.dataTransfer.getData(
-                          "application/x-supermosh-clip",
-                        );
-                        const mediaId = e.dataTransfer.getData(
-                          "application/x-supermosh-media",
-                        );
-                        if (fromStr !== "") {
-                          const fromIdx = Number(fromStr);
-                          if (!isNaN(fromIdx) && fromIdx !== idx) {
-                            onReorderClips(fromIdx, idx);
-                          }
-                        } else if (mediaId) {
-                          onDropMedia(mediaId, idx);
-                        }
-                        setDragOverIndex(null);
-                        setDraggingClipIndex(null);
-                      }}
-                      onDragEnd={() => {
-                        setDragOverIndex(null);
-                        setDraggingClipIndex(null);
-                      }}
-                      data-dragging={draggingClipIndex === idx ? "true" : undefined}
-                    >
-                      {/* Clickable seam button between clip idx-1 and clip idx */}
-                      {idx > 0 && (
-                        <button
-                          type="button"
-                          className={`nle-seam-toggle ${
-                            item.clip.keepKeys ? "is-cut" : "is-mosh"
-                          }`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onUpdateClip(item.clip.id, {
-                              keepKeys: !item.clip.keepKeys,
-                            });
-                          }}
-                          title={
-                            item.clip.keepKeys
-                              ? "Clean cut (I-frames kept). Click to strip I-frames and datamosh."
-                              : "Mosh seam (I-frames stripped). Click to restore clean cut."
-                          }
-                          aria-label={
-                            item.clip.keepKeys
-                              ? `Toggle seam before ${item.media.name} to mosh`
-                              : `Toggle seam before ${item.media.name} to clean cut`
-                          }
-                        >
-                          {item.clip.keepKeys ? "CUT" : "MOSH"}
-                        </button>
-                      )}
-
-                      {/* Filmstrip background */}
-                      {thumbs.length > 0 && (
-                        <div className="nle-filmstrip" aria-hidden="true">
-                          {Array.from({ length: thumbCount }, (_, tIdx) => {
-                            const srcIdx = Math.min(
-                              thumbs.length - 1,
-                              Math.floor((tIdx / Math.max(1, thumbCount)) * thumbs.length),
-                            );
-                            return (
-                              <img
-                                key={tIdx}
-                                src={thumbs[srcIdx]}
-                                alt=""
-                                width={64}
-                                height={36}
-                                className="nle-filmstrip-frame"
-                              />
-                            );
-                          })}
-                        </div>
-                      )}
-
-                      {/* Main clip button for selection + scrubbing */}
-                      <button
-                        type="button"
-                        className="nle-clip-body"
-                        onClick={(e) => {
-                          onSelectClip(item.clip.id);
-                          onPlayheadChange(clientXToFrame(e.clientX));
-                        }}
-                        aria-pressed={isSelected}
-                      >
-                        <span className="nle-clip-title">{item.media.name}</span>
-                        <span className="nle-clip-tags nle-mono">
-                          {item.clip.effect === "glide" && (
-                            <span className="nle-clip-badge is-bloom">
-                              BLOOM f{item.clip.from}
-                            </span>
-                          )}
-                          {item.clip.effect === "stretch" && (
-                            <span className="nle-clip-badge is-stretch">
-                              {item.clip.rate}x
-                            </span>
-                          )}
-                          {item.clip.repeat > 1 && (
-                            <span className="nle-clip-badge">
-                              x{item.clip.repeat}
-                            </span>
-                          )}
-                          <span className="nle-clip-frames">
-                            {item.outputFrames}f
-                          </span>
-                        </span>
-                      </button>
-
-                      {/* Trim handles */}
-                      <button
-                        type="button"
-                        className="nle-trim-handle nle-trim-left"
-                        aria-label={`Trim start of ${item.media.name}`}
-                        onPointerDown={(e) => startTrim(e, item, "left")}
-                        onPointerMove={moveTrim}
-                        onPointerUp={endTrim}
-                        onPointerCancel={endTrim}
-                      />
-                      <button
-                        type="button"
-                        className="nle-trim-handle nle-trim-right"
-                        aria-label={`Trim end of ${item.media.name}`}
-                        onPointerDown={(e) => startTrim(e, item, "right")}
-                        onPointerMove={moveTrim}
-                        onPointerUp={endTrim}
-                        onPointerCancel={endTrim}
-                      />
-                    </div>
-                  );
-                })
-              )}
-            </div>
-
-            {/* PKT H.264 Packet Ribbon */}
-            <div className="nle-lane nle-lane-pkt" aria-hidden="true">
-              {plan.clips.map((item) => {
-                const leftPx = item.startFrame * pxPerFrame;
-                const widthPx = Math.max(8, item.outputFrames * pxPerFrame);
-                return (
-                  <div
-                    key={item.clip.id}
-                    className={`nle-pkt-span${
-                      item.clip.effect === "glide" ? " is-bloom-span" : ""
-                    }`}
-                    style={{ left: `${leftPx}px`, width: `${widthPx}px` }}
-                  >
-                    {item.keptKeyframeOffsets.map((offset, kIdx) => (
-                      <span
-                        key={`k-${kIdx}`}
-                        className="nle-pkt-marker is-kept"
-                        style={{ left: `${offset * pxPerFrame}px` }}
-                        title="Active I-frame (Keyframe)"
-                      />
-                    ))}
-                    {item.strippedKeyframeOffsets.map((offset, sIdx) => (
-                      <span
-                        key={`s-${sIdx}`}
-                        className="nle-pkt-marker is-stripped"
-                        style={{ left: `${offset * pxPerFrame}px` }}
-                        title="Stripped I-frame (Mosh bleed point)"
-                      />
-                    ))}
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* Playhead */}
+            {/* GPU-composited Playhead (zero layout reflow on playback!) */}
             <div
               className="nle-playhead"
-              style={{ left: `${playheadFrame * pxPerFrame}px` }}
+              style={{
+                transform: `translate3d(${playheadFrame * pxPerFrame - 1}px, 0, 0)`,
+              }}
               aria-hidden="true"
             >
               <div className="nle-playhead-head" />

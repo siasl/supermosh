@@ -1,9 +1,12 @@
-import { useEffect, useState } from "react";
-import { VIDEO_CODECS, VideoCodec } from "mediabunny";
+import { memo, useEffect, useState } from "react";
 
-import { formatSeconds } from "./engine";
+import { formatMs, formatSeconds } from "./engine";
 import { CloseIcon, DownloadIcon, RenderIcon } from "./Icons";
-import { SequencePlan } from "./types";
+import {
+  EXPORT_VIDEO_CODECS,
+  type ExportVideoCodec,
+  type SequencePlan,
+} from "./types";
 
 type ExportModalProps = {
   open: boolean;
@@ -11,34 +14,36 @@ type ExportModalProps = {
   plan: SequencePlan;
   projectWidth: number;
   projectHeight: number;
-  renderedUrl: string;
-  isRenderStale: boolean;
-  isRendering: boolean;
+  remuxUrl: string;
+  remuxMs: number | null;
+  isRemuxing: boolean;
   isBaking: boolean;
   bakeProgress: number;
   bakedUrl: string;
+  bakeMs: number | null;
   exportError: string;
-  onRender: () => Promise<string | null>;
-  onBake: (codec: VideoCodec) => Promise<void>;
+  onRemux: () => Promise<string | null>;
+  onBake: (codec: ExportVideoCodec) => Promise<void>;
 };
 
-export const ExportModal = ({
+export const ExportModal = memo(function ExportModal({
   open,
   onClose,
   plan,
   projectWidth,
   projectHeight,
-  renderedUrl,
-  isRenderStale,
-  isRendering,
+  remuxUrl,
+  remuxMs,
+  isRemuxing,
   isBaking,
   bakeProgress,
   bakedUrl,
+  bakeMs,
   exportError,
-  onRender,
+  onRemux,
   onBake,
-}: ExportModalProps) => {
-  const [codec, setCodec] = useState<VideoCodec>("avc");
+}: ExportModalProps) {
+  const [codec, setCodec] = useState<ExportVideoCodec>("avc");
 
   useEffect(() => {
     if (!open) return;
@@ -54,8 +59,6 @@ export const ExportModal = ({
   const stamp = `${new Date().toLocaleDateString("sv")}_${new Date()
     .toLocaleTimeString("sv")
     .replaceAll(":", "-")}`;
-
-  const rawReady = Boolean(renderedUrl) && !isRenderStale;
 
   return (
     <div
@@ -109,33 +112,35 @@ export const ExportModal = ({
             </div>
           )}
 
-          {/* Option 1: Raw moshed MP4 */}
+          {/* Option 1: Raw moshed MP4 (Worker zero-sleep remux) */}
           <div className="nle-export-card">
             <div className="nle-export-card-head">
               <h3>Raw Moshed Bitstream (.mp4)</h3>
-              <span className="nle-count-tag">Instant</span>
+              <span className="nle-count-tag nle-mono">
+                {remuxMs !== null ? formatMs(remuxMs) : "Zero re-encode"}
+              </span>
             </div>
             <p className="nle-help-text">
-              Downloads the remuxed H.264 stream with stripped keyframes intact.
-              Fastest option, though glitch playback can vary across video
-              players and social platforms.
+              Remuxes the raw H.264 packets with stripped keyframes directly in
+              a background worker. Fastest option, though playback can vary
+              across external video players.
             </p>
             <div className="nle-export-card-actions">
-              {!rawReady ? (
+              {!remuxUrl ? (
                 <button
                   type="button"
                   className="nle-btn nle-btn-primary"
-                  disabled={isRendering || plan.totalFrames === 0}
+                  disabled={isRemuxing || plan.totalFrames === 0}
                   onClick={() => {
-                    void onRender();
+                    void onRemux();
                   }}
                 >
                   <RenderIcon size={14} />
-                  <span>{isRendering ? "Remuxing..." : "Render Raw MP4"}</span>
+                  <span>{isRemuxing ? "Remuxing..." : "Build Raw MP4"}</span>
                 </button>
               ) : (
                 <a
-                  href={renderedUrl}
+                  href={remuxUrl}
                   download={`Supermosh_raw_${stamp}.mp4`}
                   className="nle-btn nle-btn-primary"
                 >
@@ -146,15 +151,17 @@ export const ExportModal = ({
             </div>
           </div>
 
-          {/* Option 2: Baked MP4 */}
+          {/* Option 2: Baked MP4 (Direct Worker GPU decode -> GPU encode) */}
           <div className="nle-export-card">
             <div className="nle-export-card-head">
               <h3>Baked Standard Video (.mp4)</h3>
-              <span className="nle-count-tag nle-text-ok">Recommended</span>
+              <span className="nle-count-tag nle-text-ok nle-mono">
+                {bakeMs !== null ? `Baked in ${formatMs(bakeMs)}` : "Recommended"}
+              </span>
             </div>
             <p className="nle-help-text">
-              Decodes the moshed frames and re-encodes them into a clean,
-              standard MP4 so the exact glitch you see uploads cleanly to
+              Decodes and re-encodes directly from memory inside a hardware
+              WebCodecs worker so the exact datamosh uploads cleanly to
               Premiere, Resolve, YouTube, and Instagram.
             </p>
 
@@ -166,10 +173,10 @@ export const ExportModal = ({
                 id="export-codec"
                 className="nle-select nle-select-compact"
                 value={codec}
-                onChange={(e) => setCodec(e.target.value as VideoCodec)}
+                onChange={(e) => setCodec(e.target.value as ExportVideoCodec)}
                 disabled={isBaking}
               >
-                {VIDEO_CODECS.map((c) => (
+                {EXPORT_VIDEO_CODECS.map((c) => (
                   <option key={c} value={c}>
                     {c.toUpperCase()}
                   </option>
@@ -186,7 +193,7 @@ export const ExportModal = ({
                   />
                 </div>
                 <span className="nle-mono nle-text-muted">
-                  Baking frames {Math.round(bakeProgress * 100)}%
+                  Worker baking frames {Math.round(bakeProgress * 100)}%
                 </span>
               </div>
             )}
@@ -195,14 +202,18 @@ export const ExportModal = ({
               <button
                 type="button"
                 className="nle-btn"
-                disabled={isBaking || isRendering || plan.totalFrames === 0}
+                disabled={isBaking || isRemuxing || plan.totalFrames === 0}
                 onClick={() => {
                   void onBake(codec);
                 }}
               >
                 <RenderIcon size={14} />
                 <span>
-                  {isBaking ? "Baking..." : bakedUrl ? "Re-bake MP4" : "Bake Compatible MP4"}
+                  {isBaking
+                    ? "Baking..."
+                    : bakedUrl
+                      ? "Re-bake MP4"
+                      : "Bake Compatible MP4"}
                 </span>
               </button>
               {bakedUrl && !isBaking && (
@@ -221,4 +232,4 @@ export const ExportModal = ({
       </div>
     </div>
   );
-};
+});

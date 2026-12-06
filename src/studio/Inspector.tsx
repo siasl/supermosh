@@ -1,3 +1,5 @@
+import { memo } from "react";
+
 import { NumberInput } from "../v3/NumberInput";
 import { findNearestDeltaFrame, formatSeconds } from "./engine";
 import {
@@ -32,7 +34,7 @@ const EFFECT_HELP: Record<ClipEffect, string> = {
     "Resamples frames at a custom speed. Values below 1x repeat delta frames for a sludgy smear.",
 };
 
-export const Inspector = ({
+export const Inspector = memo(function Inspector({
   selectedLayout,
   selectedIndex,
   totalClips,
@@ -45,7 +47,7 @@ export const Inspector = ({
   onSplitAtPlayhead,
   onDuplicateClip,
   onDeleteClip,
-}: InspectorProps) => {
+}: InspectorProps) {
   const validMedias = medias.filter(
     (m) =>
       m.status === "ready" &&
@@ -484,4 +486,4 @@ export const Inspector = ({
       </div>
     </aside>
   );
-};
+});

@@ -1,9 +1,15 @@
+import { lazy, Suspense } from "react";
 import { Link, Route, Routes, useLocation } from "react-router-dom";
 
 import { Icon } from "./components/Icon";
-import { Home } from "./Home";
 import { Studio } from "./studio/Studio";
-import { V2 } from "./v2/V2";
+
+const Home = lazy(() =>
+  import("./Home").then((m) => ({ default: m.Home })),
+);
+const V2 = lazy(() =>
+  import("./v2/V2").then((m) => ({ default: m.V2 })),
+);
 
 export const App = () => {
   const { pathname } = useLocation();
@@ -30,12 +36,14 @@ export const App = () => {
           </a>
         </nav>
       )}
-      <Routes>
-        <Route path="/" element={<Studio />} />
-        <Route path="/v3" element={<Studio />} />
-        <Route path="/about" element={<Home />} />
-        <Route path="/v2" element={<V2 />} />
-      </Routes>
+      <Suspense fallback={<div style={{ padding: 24 }}>Loading...</div>}>
+        <Routes>
+          <Route path="/" element={<Studio />} />
+          <Route path="/v3" element={<Studio />} />
+          <Route path="/about" element={<Home />} />
+          <Route path="/v2" element={<V2 />} />
+        </Routes>
+      </Suspense>
     </>
   );
 };

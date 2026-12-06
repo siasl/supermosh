@@ -1,33 +1,31 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
-import { findNearestDeltaFrame, formatTimecode } from "./engine";
+import {
+  buildPrevKeyIndex,
+  findNearestDeltaFrame,
+  formatTimecode,
+} from "./engine";
 import {
   BloomIcon,
   LoopIcon,
   PauseIcon,
   PlayIcon,
   PlusIcon,
-  RenderIcon,
   SkipEndIcon,
   SkipStartIcon,
   StepBackIcon,
   StepForwardIcon,
 } from "./Icons";
-import { MediaItem, MonitorMode, SequencePlan } from "./types";
+import { type DecodableStream, LiveMoshDecoder } from "./liveDecoder";
+import type { MediaItem, MonitorMode, SequencePlan } from "./types";
 
 type MonitorProps = {
   mode: MonitorMode;
   onModeChange: (mode: MonitorMode) => void;
   plan: SequencePlan;
-  medias: MediaItem[];
+  decoderConfig: VideoDecoderConfig | null;
   playheadFrame: number;
   onPlayheadChange: (frame: number) => void;
-  renderedUrl: string;
-  isRenderStale: boolean;
-  isRendering: boolean;
-  renderProgress: number;
-  renderError: string;
-  onRender: () => void;
   sourceMedia: MediaItem | null;
   projectWidth: number;
   projectHeight: number;
@@ -39,35 +37,74 @@ type MonitorProps = {
   ) => void;
 };
 
+let sourceStreamVersionCounter = 100_000;
+
 export const Monitor = ({
   mode,
   onModeChange,
   plan,
-  medias,
+  decoderConfig,
   playheadFrame,
   onPlayheadChange,
-  renderedUrl,
-  isRenderStale,
-  isRendering,
-  renderProgress,
-  renderError,
-  onRender,
   sourceMedia,
   projectWidth,
   projectHeight,
   onInsertSourceClip,
 }: MonitorProps) => {
-  const programVideoRef = useRef<HTMLVideoElement | null>(null);
-  const roughVideoRef = useRef<HTMLVideoElement | null>(null);
-  const sourceVideoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const decoderRef = useRef<LiveMoshDecoder | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [loop, setLoop] = useState(true);
+  const [decodeWarning, setDecodeWarning] = useState("");
 
-  // Source monitor in/out marks
+  // Source monitor state
   const [sourceFrame, setSourceFrame] = useState(0);
   const [sourceIn, setSourceIn] = useState(0);
   const [sourceOut, setSourceOut] = useState(60);
+
+  // Build O(1) DecodableStream for Program (live H.264 mosh!)
+  const programStream = useMemo<DecodableStream>(() => {
+    const packets = plan.packets;
+    return {
+      version: plan.version,
+      length: packets.length,
+      prevKeyIndex: plan.prevKeyIndex,
+      getChunk: (i: number) => {
+        const ref = packets[i];
+        if (!ref) return null;
+        return new EncodedVideoChunk({
+          type: ref.keptKeyframe ? "key" : "delta",
+          timestamp: Math.round(ref.outputTimestamp * 1_000_000),
+          duration: Math.max(1, Math.round(ref.outputDuration * 1_000_000)),
+          data: ref.pkt.data,
+        });
+      },
+    };
+  }, [plan]);
+
+  // Build O(1) DecodableStream for Source clip scrubbing
+  const sourceStream = useMemo<DecodableStream | null>(() => {
+    if (!sourceMedia || sourceMedia.pkts.length === 0) return null;
+    const pkts = sourceMedia.pkts;
+    const prevKeyIndex = buildPrevKeyIndex(pkts);
+    const version = sourceStreamVersionCounter++;
+    return {
+      version,
+      length: pkts.length,
+      prevKeyIndex,
+      getChunk: (i: number) => {
+        const pkt = pkts[i];
+        if (!pkt) return null;
+        return new EncodedVideoChunk({
+          type: pkt.type,
+          timestamp: Math.round(pkt.timestamp * 1_000_000),
+          duration: Math.max(1, Math.round(pkt.duration * 1_000_000)),
+          data: pkt.data,
+        });
+      },
+    };
+  }, [sourceMedia?.id, sourceMedia?.pkts]);
 
   // Reset source marks when switching source clip
   useEffect(() => {
@@ -78,160 +115,187 @@ export const Monitor = ({
     setIsPlaying(false);
   }, [sourceMedia?.id, sourceMedia?.pkts.length]);
 
-  // Stop playback when switching monitor modes or rendering
   useEffect(() => {
     setIsPlaying(false);
-  }, [mode, isRendering]);
+    setDecodeWarning("");
+  }, [mode]);
 
-  const activePacket =
-    plan.packets[
-      Math.max(0, Math.min(playheadFrame, Math.max(0, plan.packets.length - 1)))
-    ] ?? null;
-
-  const roughMedia = activePacket
-    ? medias.find((m) => m.id === activePacket.mediaId) ?? null
-    : null;
-
-  const useRenderedVideo = Boolean(renderedUrl) && !isRenderStale;
-
-  // Sync rendered video element to playhead when paused / scrubbed
+  // Initialize LiveMoshDecoder once per mounted canvas
   useEffect(() => {
-    if (mode !== "program" || !useRenderedVideo) return;
-    const vid = programVideoRef.current;
-    if (!vid || isPlaying) return;
-    const targetTime = activePacket?.outputTimestamp ?? 0;
-    if (Math.abs(vid.currentTime - targetTime) > 0.012) {
-      vid.currentTime = targetTime;
-    }
-  }, [mode, useRenderedVideo, playheadFrame, activePacket?.outputTimestamp, isPlaying]);
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const instance = new LiveMoshDecoder(canvas, (msg) => {
+      setDecodeWarning(msg);
+    });
+    decoderRef.current = instance;
+    return () => {
+      instance.dispose();
+      decoderRef.current = null;
+    };
+  }, []);
 
-  // Sync rough-cut preview video element to active source frame
+  // Decode current frame live whenever playhead, sourceFrame, or sequence plan changes
   useEffect(() => {
-    if (mode !== "program" || useRenderedVideo) return;
-    const vid = roughVideoRef.current;
-    if (!vid || !activePacket || !roughMedia) return;
-    const targetTime = activePacket.pkt.timestamp;
-    if (isFinite(targetTime) && Math.abs(vid.currentTime - targetTime) > 0.015) {
-      vid.currentTime = targetTime;
-    }
-  }, [mode, useRenderedVideo, activePacket, roughMedia]);
+    const dec = decoderRef.current;
+    if (!dec) return;
 
-  // Sync source monitor video element to sourceFrame
-  useEffect(() => {
-    if (mode !== "source" || !sourceMedia) return;
-    const vid = sourceVideoRef.current;
-    if (!vid || isPlaying) return;
-    const pkt = sourceMedia.pkts[sourceFrame];
-    if (pkt && Math.abs(vid.currentTime - pkt.timestamp) > 0.012) {
-      vid.currentTime = pkt.timestamp;
+    if (mode === "program") {
+      if (!decoderConfig || programStream.length === 0) return;
+      setDecodeWarning("");
+      dec.requestFrame(programStream, decoderConfig, playheadFrame, isPlaying);
+    } else if (
+      mode === "source" &&
+      sourceStream &&
+      sourceMedia?.decoderConfig
+    ) {
+      setDecodeWarning("");
+      dec.requestFrame(
+        sourceStream,
+        sourceMedia.decoderConfig,
+        sourceFrame,
+        isPlaying,
+      );
     }
-  }, [mode, sourceMedia, sourceFrame, isPlaying]);
+  }, [
+    mode,
+    decoderConfig,
+    programStream,
+    playheadFrame,
+    sourceStream,
+    sourceMedia?.decoderConfig,
+    sourceFrame,
+    isPlaying,
+  ]);
 
-  // Playback loop for rendered program, rough-cut program, and source monitor
+  // Timestamp-accurate requestAnimationFrame playback loop (zero <video> lag!)
+  const playheadRef = useRef(playheadFrame);
+  playheadRef.current = playheadFrame;
+  const sourceFrameRef = useRef(sourceFrame);
+  sourceFrameRef.current = sourceFrame;
+
   useEffect(() => {
     if (!isPlaying) return;
 
-    if (mode === "program" && useRenderedVideo) {
-      const vid = programVideoRef.current;
-      if (!vid) return;
-      vid.play().catch(() => setIsPlaying(false));
-      let raf = 0;
-      const tick = () => {
-        if (!vid || vid.paused) return;
-        const t = vid.currentTime;
-        // Binary search or scan for closest packet by timestamp
-        let lo = 0;
-        let hi = plan.packets.length - 1;
-        while (lo < hi) {
-          const mid = (lo + hi + 1) >> 1;
-          if (plan.packets[mid].outputTimestamp <= t + 0.004) {
-            lo = mid;
-          } else {
-            hi = mid - 1;
-          }
-        }
-        onPlayheadChange(lo);
-        raf = requestAnimationFrame(tick);
-      };
-      raf = requestAnimationFrame(tick);
-      return () => {
-        cancelAnimationFrame(raf);
-        vid.pause();
-      };
-    }
-
-    if (mode === "program" && !useRenderedVideo) {
+    if (mode === "program") {
       if (plan.totalFrames === 0) {
         setIsPlaying(false);
         return;
       }
-      const intervalMs = 1000 / Math.max(1, plan.fps);
-      let current = playheadFrame;
-      const id = window.setInterval(() => {
-        current++;
-        if (current >= plan.totalFrames) {
+      const startTime = performance.now();
+      const startFrame = playheadRef.current;
+      const startOffsetSec = plan.packets[startFrame]?.outputTimestamp ?? 0;
+      const totalDur = Math.max(0.033, plan.totalDurationSec);
+
+      let rafId = 0;
+      let lastIdx = startFrame;
+
+      const tick = (now: number) => {
+        let elapsedSec = startOffsetSec + (now - startTime) / 1000;
+        if (elapsedSec >= totalDur) {
           if (loop) {
-            current = 0;
+            elapsedSec = elapsedSec % totalDur;
           } else {
+            onPlayheadChange(plan.totalFrames - 1);
             setIsPlaying(false);
             return;
           }
         }
-        onPlayheadChange(current);
-      }, intervalMs);
-      return () => window.clearInterval(id);
-    }
 
-    if (mode === "source" && sourceMedia) {
-      const vid = sourceVideoRef.current;
-      if (!vid) return;
-      vid.play().catch(() => setIsPlaying(false));
-      let raf = 0;
-      const tick = () => {
-        if (!vid || vid.paused) return;
-        const t = vid.currentTime;
+        // Binary search packet index for exact stretch/bloom timing
         let lo = 0;
-        let hi = sourceMedia.pkts.length - 1;
+        let hi = plan.packets.length - 1;
         while (lo < hi) {
           const mid = (lo + hi + 1) >> 1;
-          if (sourceMedia.pkts[mid].timestamp <= t + 0.004) {
+          if (plan.packets[mid].outputTimestamp <= elapsedSec + 0.002) {
             lo = mid;
           } else {
             hi = mid - 1;
           }
         }
-        setSourceFrame(lo);
-        raf = requestAnimationFrame(tick);
-      };
-      raf = requestAnimationFrame(tick);
-      return () => {
-        cancelAnimationFrame(raf);
-        vid.pause();
-      };
-    }
-  }, [
-    isPlaying,
-    mode,
-    useRenderedVideo,
-    plan.packets,
-    plan.totalFrames,
-    plan.fps,
-    loop,
-    sourceMedia,
-  ]);
 
-  // Listen for Spacebar play/pause from parent via custom event
+        if (lo !== lastIdx) {
+          lastIdx = lo;
+          onPlayheadChange(lo);
+        }
+        rafId = requestAnimationFrame(tick);
+      };
+
+      rafId = requestAnimationFrame(tick);
+      return () => cancelAnimationFrame(rafId);
+    }
+
+    if (mode === "source" && sourceMedia && sourceMedia.pkts.length > 0) {
+      const pkts = sourceMedia.pkts;
+      const startTime = performance.now();
+      const startIdx = sourceFrameRef.current;
+      const baseTs = pkts[0]?.timestamp ?? 0;
+      const startOffsetSec = (pkts[startIdx]?.timestamp ?? baseTs) - baseTs;
+      const totalDur = Math.max(0.033, sourceMedia.durationSec);
+
+      let rafId = 0;
+      let lastIdx = startIdx;
+
+      const tick = (now: number) => {
+        let elapsedSec = startOffsetSec + (now - startTime) / 1000;
+        if (elapsedSec >= totalDur) {
+          if (loop) {
+            elapsedSec = elapsedSec % totalDur;
+          } else {
+            setSourceFrame(pkts.length - 1);
+            setIsPlaying(false);
+            return;
+          }
+        }
+
+        const targetTs = baseTs + elapsedSec;
+        let lo = 0;
+        let hi = pkts.length - 1;
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >> 1;
+          if (pkts[mid].timestamp <= targetTs + 0.002) {
+            lo = mid;
+          } else {
+            hi = mid - 1;
+          }
+        }
+
+        if (lo !== lastIdx) {
+          lastIdx = lo;
+          setSourceFrame(lo);
+        }
+        rafId = requestAnimationFrame(tick);
+      };
+
+      rafId = requestAnimationFrame(tick);
+      return () => cancelAnimationFrame(rafId);
+    }
+  }, [isPlaying, mode, plan, loop, sourceMedia, onPlayheadChange]);
+
+  // Listen for Spacebar play/pause
   useEffect(() => {
     const onTogglePlay = () => {
       if (mode === "program" && plan.totalFrames === 0) return;
       if (mode === "source" && (!sourceMedia || sourceMedia.pkts.length === 0))
         return;
-      setIsPlaying((prev) => !prev);
+      setIsPlaying((prev) => {
+        if (!prev) {
+          if (mode === "program" && playheadRef.current >= plan.totalFrames - 1) {
+            onPlayheadChange(0);
+          } else if (
+            mode === "source" &&
+            sourceMedia &&
+            sourceFrameRef.current >= sourceMedia.pkts.length - 1
+          ) {
+            setSourceFrame(0);
+          }
+        }
+        return !prev;
+      });
     };
     window.addEventListener("supermosh:toggle-play", onTogglePlay);
     return () =>
       window.removeEventListener("supermosh:toggle-play", onTogglePlay);
-  }, [mode, plan.totalFrames, sourceMedia]);
+  }, [mode, plan.totalFrames, sourceMedia, onPlayheadChange]);
 
   const togglePlay = () => {
     if (mode === "program" && plan.totalFrames === 0) return;
@@ -255,11 +319,9 @@ export const Monitor = ({
     setIsPlaying(false);
     if (mode === "program") {
       if (plan.totalFrames === 0) return;
-      const next = Math.max(
-        0,
-        Math.min(plan.totalFrames - 1, playheadFrame + delta),
+      onPlayheadChange(
+        Math.max(0, Math.min(plan.totalFrames - 1, playheadFrame + delta)),
       );
-      onPlayheadChange(next);
     } else if (sourceMedia && sourceMedia.pkts.length > 0) {
       setSourceFrame((f) =>
         Math.max(0, Math.min(sourceMedia.pkts.length - 1, f + delta)),
@@ -281,6 +343,11 @@ export const Monitor = ({
       setSourceFrame(Math.max(0, sourceMedia.pkts.length - 1));
   };
 
+  const activePacket =
+    plan.packets[
+      Math.max(0, Math.min(playheadFrame, Math.max(0, plan.packets.length - 1)))
+    ] ?? null;
+
   const displayFps =
     mode === "source" && sourceMedia ? sourceMedia.fps : plan.fps;
   const displayFrame = mode === "source" ? sourceFrame : playheadFrame;
@@ -301,6 +368,12 @@ export const Monitor = ({
     sourceMedia.status === "ready" &&
     sourceMedia.width === projectWidth &&
     sourceMedia.height === projectHeight;
+
+  const showCanvas =
+    (mode === "program" && plan.totalFrames > 0 && Boolean(decoderConfig)) ||
+    (mode === "source" &&
+      Boolean(sourceMedia) &&
+      (sourceMedia?.pkts.length ?? 0) > 0);
 
   return (
     <section className="nle-panel nle-monitor" aria-label="Video monitor">
@@ -328,26 +401,12 @@ export const Monitor = ({
 
         <div className="nle-monitor-status">
           {mode === "program" && plan.totalFrames > 0 && (
-            <>
-              {isRendering ? (
-                <span className="nle-status-pill nle-status-info">
-                  Remuxing {Math.round(renderProgress * 100)}%
-                </span>
-              ) : useRenderedVideo ? (
-                <span className="nle-status-pill nle-status-ok">
-                  Rendered Mosh
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  className="nle-btn nle-btn-xs nle-btn-primary"
-                  onClick={onRender}
-                >
-                  <RenderIcon size={13} />
-                  <span>Render Mosh Preview</span>
-                </button>
-              )}
-            </>
+            <span
+              className="nle-status-pill nle-status-ok"
+              title="Real-time WebCodecs hardware H.264 decoder active"
+            >
+              Live Mosh
+            </span>
           )}
           {currentPacketType && (
             <span
@@ -367,75 +426,42 @@ export const Monitor = ({
       </div>
 
       <div className="nle-viewport">
-        {renderError && mode === "program" && (
-          <div className="nle-viewport-error" role="alert">
-            <span>Render error: {renderError}</span>
+        {decodeWarning && (
+          <div className="nle-viewport-error" role="status">
+            <span>Decoder recovered: {decodeWarning}</span>
           </div>
         )}
 
-        {mode === "program" ? (
-          plan.totalFrames === 0 ? (
-            <div className="nle-empty-state">
-              <p className="nle-empty-title">Timeline is empty</p>
-              <p className="nle-empty-desc">
-                Import footage in the Media Bin and click + or drag a clip onto
-                track V1 below to start editing.
-              </p>
-            </div>
-          ) : useRenderedVideo ? (
-            <video
-              ref={programVideoRef}
-              key={renderedUrl}
-              src={renderedUrl}
-              className="nle-video"
-              style={{ aspectRatio: `${projectWidth} / ${projectHeight}` }}
-              muted
-              loop={loop}
-              playsInline
-              onEnded={() => {
-                if (!loop) setIsPlaying(false);
-              }}
-            />
-          ) : roughMedia ? (
-            <div className="nle-rough-wrap">
-              <video
-                ref={roughVideoRef}
-                key={roughMedia.url}
-                src={roughMedia.url}
-                className="nle-video"
-                style={{ aspectRatio: `${projectWidth} / ${projectHeight}` }}
-                muted
-                playsInline
-                preload="auto"
-              />
-              <div className="nle-rough-caption">
-                Rough cut preview. Click Render Mosh to view real H.264 glitching.
-              </div>
-            </div>
-          ) : null
-        ) : !sourceMedia ? (
+        <canvas
+          ref={canvasRef}
+          width={projectWidth}
+          height={projectHeight}
+          className="nle-video"
+          style={{
+            aspectRatio: `${projectWidth} / ${projectHeight}`,
+            display: showCanvas ? "block" : "none",
+          }}
+        />
+
+        {!showCanvas && mode === "program" && (
+          <div className="nle-empty-state">
+            <p className="nle-empty-title">Timeline is empty</p>
+            <p className="nle-empty-desc">
+              Import footage in the Media Bin and click + or drag a clip onto
+              track V1 below. Datamosh preview renders live in hardware as you
+              edit.
+            </p>
+          </div>
+        )}
+
+        {!showCanvas && mode === "source" && (
           <div className="nle-empty-state">
             <p className="nle-empty-title">No source clip selected</p>
             <p className="nle-empty-desc">
-              Click any clip in the Media Bin to inspect its frames, mark In and
+              Click any ready clip in the Media Bin to scrub frames, mark In and
               Out points, or insert a bloom frame directly.
             </p>
           </div>
-        ) : (
-          <video
-            ref={sourceVideoRef}
-            key={sourceMedia.url}
-            src={sourceMedia.url}
-            className="nle-video"
-            style={{ aspectRatio: `${projectWidth} / ${projectHeight}` }}
-            muted
-            loop={loop}
-            playsInline
-            preload="auto"
-            onEnded={() => {
-              if (!loop) setIsPlaying(false);
-            }}
-          />
         )}
       </div>
 
@@ -463,7 +489,9 @@ export const Monitor = ({
               onClick={() => {
                 setSourceIn(sourceFrame);
                 if (sourceOut <= sourceFrame) {
-                  setSourceOut(Math.min(sourceMedia.pkts.length, sourceFrame + 1));
+                  setSourceOut(
+                    Math.min(sourceMedia.pkts.length, sourceFrame + 1),
+                  );
                 }
               }}
             >
@@ -513,7 +541,9 @@ export const Monitor = ({
       {/* Transport bar */}
       <div className="nle-transport">
         <div className="nle-transport-time nle-mono">
-          <span className="nle-tc">{formatTimecode(displayFrame, displayFps)}</span>
+          <span className="nle-tc">
+            {formatTimecode(displayFrame, displayFps)}
+          </span>
           <span className="nle-frame-counter">
             F {displayTotal > 0 ? displayFrame + 1 : 0} / {displayTotal}
           </span>

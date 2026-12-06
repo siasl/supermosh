@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { memo, useEffect } from "react";
 
 import { CloseIcon } from "./Icons";
 
@@ -20,7 +20,10 @@ const SHORTCUTS: { keys: string; action: string }[] = [
   { keys: "Escape", action: "Close open dialog" },
 ];
 
-export const ShortcutsModal = ({ open, onClose }: ShortcutsModalProps) => {
+export const ShortcutsModal = memo(function ShortcutsModal({
+  open,
+  onClose,
+}: ShortcutsModalProps) {
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -73,4 +76,4 @@ export const ShortcutsModal = ({ open, onClose }: ShortcutsModalProps) => {
       </div>
     </div>
   );
-};
+});
