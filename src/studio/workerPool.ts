@@ -1,3 +1,8 @@
+import { CancelledError } from "./engine";
+import {
+  cancelFfmpegFallbackJob,
+  transcodeWithFfmpegFallback,
+} from "./ffmpegFallback";
 import {
   cloneDecoderConfig,
   type PacketSlab,
@@ -23,6 +28,7 @@ export type WorkerIngestResult = {
   durationSec: number;
   elapsedMs: number;
   mode: IngestMode;
+  compatibleFile?: File;
 };
 
 export type WorkerBinaryResult = {
@@ -38,6 +44,7 @@ type CachedIngest = {
   decoderConfig: VideoDecoderConfig;
   fps: number;
   durationSec: number;
+  compatibleFile?: File;
 };
 
 type WorkerEvent =
@@ -65,10 +72,16 @@ type WorkerEvent =
       buffer: ArrayBuffer;
       elapsedMs: number;
     }
-  | { type: "error"; jobId: string; error: string };
+  | {
+      type: "error";
+      jobId: string;
+      error: string;
+      fallbackRecommended?: boolean;
+    };
 
 const ingestCache = new Map<string, CachedIngest>();
 const activeWorkers = new Map<string, Worker>();
+const cancelledPoolJobs = new Set<string>();
 
 const makeCacheKey = (file: File, width: number, height: number) =>
   `${file.name}:${file.size}:${file.lastModified}:${width}x${height}`;
@@ -102,6 +115,8 @@ const releaseSlot = () => {
 };
 
 export const cancelWorkerJob = (jobId: string) => {
+  cancelledPoolJobs.add(jobId);
+  cancelFfmpegFallbackJob(jobId);
   const worker = activeWorkers.get(jobId);
   if (worker) {
     worker.postMessage({ type: "cancel", jobId });
@@ -110,32 +125,29 @@ export const cancelWorkerJob = (jobId: string) => {
   }
 };
 
-export const ingestMediaInWorker = async (
+type WorkerAttempt =
+  | { ok: true; result: WorkerIngestResult }
+  | { ok: false; error: Error; fallbackRecommended: boolean };
+
+const runWorkerIngestOnce = async (
   jobId: string,
   file: File,
   width: number,
   height: number,
   existingDecoderConfig: VideoDecoderConfig | null,
   onProgress: (p: number) => void,
-  forceTranscode = false,
-): Promise<WorkerIngestResult> => {
-  const cacheKey = `${makeCacheKey(file, width, height)}:${forceTranscode ? "hw" : "auto"}`;
-  const cached = ingestCache.get(cacheKey);
-  if (cached) {
-    onProgress(1);
-    return {
-      ...cached,
-      elapsedMs: 1,
-      mode: "cached",
-    };
-  }
-
+  forceTranscode: boolean,
+): Promise<WorkerAttempt> => {
   await acquireSlot();
   try {
+    if (cancelledPoolJobs.has(jobId)) {
+      return { ok: false, error: new CancelledError(), fallbackRecommended: false };
+    }
+
     const worker = createWorker();
     activeWorkers.set(jobId, worker);
 
-    return await new Promise<WorkerIngestResult>((resolve, reject) => {
+    return await new Promise<WorkerAttempt>((resolve) => {
       const cleanup = () => {
         if (activeWorkers.get(jobId) === worker) {
           activeWorkers.delete(jobId);
@@ -158,30 +170,37 @@ export const ingestMediaInWorker = async (
           }
           const thumbnails = msg.thumbnails.map((b) => URL.createObjectURL(b));
           const poster = thumbnails[0] ?? "";
-          const result: CachedIngest = {
-            poster,
-            thumbnails,
-            pkts,
-            keyframeIndices,
-            decoderConfig: msg.decoderConfig,
-            fps: msg.fps,
-            durationSec: msg.durationSec,
-          };
-          ingestCache.set(cacheKey, result);
           resolve({
-            ...result,
-            elapsedMs: msg.elapsedMs,
-            mode: msg.mode,
+            ok: true,
+            result: {
+              poster,
+              thumbnails,
+              pkts,
+              keyframeIndices,
+              decoderConfig: msg.decoderConfig,
+              fps: msg.fps,
+              durationSec: msg.durationSec,
+              elapsedMs: msg.elapsedMs,
+              mode: msg.mode,
+            },
           });
         } else if (msg.type === "error") {
           cleanup();
-          reject(new Error(msg.error));
+          resolve({
+            ok: false,
+            error: new Error(msg.error),
+            fallbackRecommended: Boolean(msg.fallbackRecommended),
+          });
         }
       };
 
       worker.onerror = (err) => {
         cleanup();
-        reject(new Error(err.message || "Media worker failed."));
+        resolve({
+          ok: false,
+          error: new Error(err.message || "Media worker failed."),
+          fallbackRecommended: false,
+        });
       };
 
       const existingDesc = existingDecoderConfig
@@ -201,6 +220,101 @@ export const ingestMediaInWorker = async (
   } finally {
     releaseSlot();
   }
+};
+
+export const ingestMediaInWorker = async (
+  jobId: string,
+  file: File,
+  width: number,
+  height: number,
+  existingDecoderConfig: VideoDecoderConfig | null,
+  onProgress: (p: number) => void,
+  forceTranscode = false,
+  onStage?: (stage: string) => void,
+): Promise<WorkerIngestResult> => {
+  cancelledPoolJobs.delete(jobId);
+
+  const cacheKey = `${makeCacheKey(file, width, height)}:${forceTranscode ? "hw" : "auto"}`;
+  const cached = ingestCache.get(cacheKey);
+  if (cached) {
+    onProgress(1);
+    return {
+      ...cached,
+      elapsedMs: 1,
+      mode: "cached",
+    };
+  }
+
+  const t0 = performance.now();
+  onStage?.("Worker H.264");
+
+  const firstAttempt = await runWorkerIngestOnce(
+    jobId,
+    file,
+    width,
+    height,
+    existingDecoderConfig,
+    onProgress,
+    forceTranscode,
+  );
+
+  if (firstAttempt.ok) {
+    const { elapsedMs, mode, ...cacheable } = firstAttempt.result;
+    ingestCache.set(cacheKey, cacheable);
+    return { ...cacheable, elapsedMs, mode };
+  }
+
+  if (cancelledPoolJobs.has(jobId) || !firstAttempt.fallbackRecommended) {
+    cancelledPoolJobs.delete(jobId);
+    throw firstAttempt.error;
+  }
+
+  // Automatic lazy FFmpeg.wasm fallback for incompatible containers/codecs (ProRes, MJPEG, 10-bit, AVI, MKV, etc.)
+  const compatibleFile = await transcodeWithFfmpegFallback(
+    jobId,
+    file,
+    width,
+    height,
+    onProgress,
+    onStage,
+  );
+
+  if (cancelledPoolJobs.has(jobId)) {
+    cancelledPoolJobs.delete(jobId);
+    throw new CancelledError();
+  }
+
+  onStage?.("Extracting packets");
+  const secondAttempt = await runWorkerIngestOnce(
+    jobId,
+    compatibleFile,
+    width,
+    height,
+    existingDecoderConfig,
+    (p) => onProgress(0.85 + p * 0.15),
+    forceTranscode,
+  );
+
+  if (!secondAttempt.ok) {
+    throw secondAttempt.error;
+  }
+
+  const totalElapsedMs = Math.round(performance.now() - t0);
+  const { elapsedMs: _innerMs, mode: _innerMode, ...base } = secondAttempt.result;
+  void _innerMs;
+  void _innerMode;
+
+  const finalCached: CachedIngest = {
+    ...base,
+    compatibleFile,
+  };
+  ingestCache.set(cacheKey, finalCached);
+
+  return {
+    ...finalCached,
+    elapsedMs: totalElapsedMs,
+    mode: "ffmpeg",
+  };
 };
 
 const packSequencePlan = (plan: SequencePlan) => {

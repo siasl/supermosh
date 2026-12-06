@@ -22,6 +22,7 @@ type MediaBinProps = {
 const MODE_LABELS: Record<NonNullable<MediaItem["ingestMode"]>, string> = {
   direct: "Direct",
   hardware: "HW",
+  ffmpeg: "FFmpeg",
   cached: "Cache",
 };
 
@@ -68,7 +69,7 @@ export const MediaBin = memo(function MediaBin({
       <input
         ref={fileInputRef}
         type="file"
-        accept="video/*"
+        accept="video/*,.mov,.qt,.mp4,.m4v,.webm,.mkv,.avi,.mts,.m2ts,.ts,.flv,.wmv,.ogv,.3gp,.gif"
         multiple
         className="sr-only"
         aria-label="Import video files"
@@ -103,8 +104,9 @@ export const MediaBin = memo(function MediaBin({
           <div className="nle-empty-state">
             <p className="nle-empty-title">No footage imported</p>
             <p className="nle-empty-desc">
-              Drop MP4, WebM, or MOV files anywhere in this window. Multiple
-              files transcode in parallel via Web Workers and hardware WebCodecs.
+              Drop MP4, MOV, WebM, MKV, or AVI files anywhere here. Compatible
+              clips use hardware WebCodecs; unsupported codecs auto-convert via
+              FFmpeg.
             </p>
             <button
               type="button"
@@ -186,7 +188,8 @@ export const MediaBin = memo(function MediaBin({
                             />
                           </div>
                           <span className="nle-mono nle-text-muted">
-                            Worker H.264 {Math.round(media.progress * 100)}%
+                            {media.statusDetail || "Worker H.264"}{" "}
+                            {Math.round(media.progress * 100)}%
                           </span>
                         </div>
                       )}

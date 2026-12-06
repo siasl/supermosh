@@ -62,6 +62,65 @@ const cancelledJobs = new Set<string>();
 const FILMSTRIP_COUNT = 10;
 const PROGRESS_INTERVAL_MS = 80;
 
+class FallbackRecommendedError extends Error {
+  readonly fallbackRecommended = true;
+  constructor(message: string) {
+    super(message);
+    this.name = "FallbackRecommendedError";
+  }
+}
+
+const SAFE_8BIT_FORMATS = new Set<string>([
+  "I420",
+  "I420A",
+  "NV12",
+  "RGBA",
+  "RGBX",
+  "BGRA",
+  "BGRX",
+]);
+
+const isDirectEncodable8Bit = (frame: VideoFrame): boolean => {
+  if (!frame.format || !SAFE_8BIT_FORMATS.has(frame.format)) return false;
+  const transfer = frame.colorSpace?.transfer as string | null | undefined;
+  if (transfer === "pq" || transfer === "hlg") return false;
+  return true;
+};
+
+const pickDecoderConfig = async (
+  sourceConfig: VideoDecoderConfig,
+): Promise<VideoDecoderConfig> => {
+  const hwCandidate: VideoDecoderConfig = {
+    ...sourceConfig,
+    hardwareAcceleration: "prefer-hardware",
+  };
+  try {
+    const hwSupport = await VideoDecoder.isConfigSupported(hwCandidate);
+    if (hwSupport.supported) {
+      return hwSupport.config ?? hwCandidate;
+    }
+  } catch {
+    // Fall through to software/default preference
+  }
+
+  const swCandidate: VideoDecoderConfig = {
+    ...sourceConfig,
+    hardwareAcceleration: "no-preference",
+  };
+  try {
+    const swSupport = await VideoDecoder.isConfigSupported(swCandidate);
+    if (swSupport.supported) {
+      return swSupport.config ?? swCandidate;
+    }
+  } catch {
+    // Handled below
+  }
+
+  throw new FallbackRecommendedError(
+    `Browser WebCodecs cannot decode codec ${sourceConfig.codec}.`,
+  );
+};
+
 const workerScope = self as unknown as {
   postMessage: (message: unknown, transfer?: Transferable[]) => void;
 };
@@ -76,8 +135,14 @@ const pickEncoderConfig = async (
   framerate: number,
 ): Promise<VideoEncoderConfig> => {
   const pixels = width * height;
-  // Level 5.1 (0x33) for >1080p (4K), Level 4.2 (0x2a) for <=1080p
-  const levelHex = pixels > 2_097_152 ? "33" : "2a";
+  // Level 5.2 (0x34) for 4K or >60fps HD, Level 5.1 (0x33) fallback, Level 4.2 (0x2a) for <=1080p60
+  const levelHex =
+    pixels > 2_097_152 || (pixels > 921_600 && framerate > 60)
+      ? "34"
+      : pixels > 2_097_152
+        ? "33"
+        : "2a";
+  const fallbackLevelHex = pixels > 2_097_152 ? "33" : "2a";
   const bitrate = Math.max(
     2_000_000,
     Math.min(18_000_000, Math.round(pixels * 5.5)),
@@ -94,42 +159,56 @@ const pickEncoderConfig = async (
       latencyMode: "realtime",
       avc: { format: "avc" },
     },
+    ...(levelHex !== fallbackLevelHex
+      ? [
+          {
+            codec: `avc1.42c0${fallbackLevelHex}`,
+            width,
+            height,
+            bitrate,
+            framerate: Math.min(60, framerate),
+            hardwareAcceleration: "prefer-hardware" as const,
+            latencyMode: "realtime" as const,
+            avc: { format: "avc" as const },
+          },
+        ]
+      : []),
     {
-      codec: `avc1.42e0${levelHex}`,
+      codec: `avc1.42e0${fallbackLevelHex}`,
       width,
       height,
       bitrate,
-      framerate,
+      framerate: Math.min(60, framerate),
       hardwareAcceleration: "prefer-hardware",
       latencyMode: "realtime",
       avc: { format: "avc" },
     },
     {
-      codec: `avc1.4200${levelHex}`,
+      codec: `avc1.4200${fallbackLevelHex}`,
       width,
       height,
       bitrate,
-      framerate,
+      framerate: Math.min(60, framerate),
       hardwareAcceleration: "no-preference",
       latencyMode: "realtime",
       avc: { format: "avc" },
     },
     {
-      codec: `avc1.42c0${levelHex}`,
+      codec: `avc1.42c0${fallbackLevelHex}`,
       width,
       height,
       bitrate,
-      framerate,
+      framerate: Math.min(60, framerate),
       hardwareAcceleration: "no-preference",
       latencyMode: "quality",
       avc: { format: "avc" },
     },
     {
-      codec: `avc1.4d40${levelHex}`,
+      codec: `avc1.4d40${fallbackLevelHex}`,
       width,
       height,
       bitrate,
-      framerate,
+      framerate: Math.min(60, framerate),
       hardwareAcceleration: "prefer-hardware",
       latencyMode: "realtime",
       avc: { format: "avc" },
@@ -216,18 +295,29 @@ const handleIngest = async (req: IngestRequest) => {
     source: new BlobSource(file),
   });
 
-  const track = await input.getPrimaryVideoTrack();
-  if (!track) throw new Error("No video track found in this file.");
+  let track: Awaited<ReturnType<Input["getPrimaryVideoTrack"]>>;
+  try {
+    track = await input.getPrimaryVideoTrack();
+  } catch (err) {
+    throw new FallbackRecommendedError(
+      `Unsupported container format (${err instanceof Error ? err.message : String(err)}).`,
+    );
+  }
+  if (!track) {
+    throw new FallbackRecommendedError("No readable video track found in this container.");
+  }
   const canDecode = await track.canDecode();
   if (!canDecode) {
-    throw new Error(
-      "This browser cannot decode the video codec in this file. Try MP4/H.264 or WebM.",
+    throw new FallbackRecommendedError(
+      "This browser cannot decode the video codec directly.",
     );
   }
 
   const sourceDecoderConfig = await track.getDecoderConfig();
   if (!sourceDecoderConfig) {
-    throw new Error("Could not read decoder config from video track.");
+    throw new FallbackRecommendedError(
+      "Could not read WebCodecs decoder config from video track.",
+    );
   }
 
   const [codedW, codedH, rotation, durationRaw, packetStats] =
@@ -411,9 +501,10 @@ const handleIngest = async (req: IngestRequest) => {
           }
         }
 
-        // Zero-copy passthrough when dimensions match, single-blit otherwise
+        // Zero-copy passthrough only for 8-bit SDR frames at exact dimensions; 10-bit/HDR/scaled frames normalize via 8-bit canvas
         if (
           !needsCanvasResize &&
+          isDirectEncodable8Bit(frame) &&
           frame.displayWidth === width &&
           frame.displayHeight === height
         ) {
@@ -489,10 +580,8 @@ const handleIngest = async (req: IngestRequest) => {
     }
   });
 
-  decoder.configure({
-    ...sourceDecoderConfig,
-    hardwareAcceleration: "prefer-hardware",
-  });
+  const resolvedDecoderConfig = await pickDecoderConfig(sourceDecoderConfig);
+  decoder.configure(resolvedDecoderConfig);
 
   const pktSink = new EncodedPacketSink(track);
   let seenFirstKey = false;
@@ -551,10 +640,16 @@ const handleIngest = async (req: IngestRequest) => {
     } catch {
       // ignore
     }
-    throw err;
+    if (err instanceof FallbackRecommendedError) throw err;
+    throw new FallbackRecommendedError(
+      err instanceof Error ? err.message : String(err),
+    );
   }
 
-  if (fatalError) throw fatalError;
+  const finalErr = fatalError as Error | null;
+  if (finalErr) {
+    throw new FallbackRecommendedError(finalErr.message);
+  }
   if (cancelledJobs.has(jobId)) return;
 
   if (encodedPackets.length === 0) {
@@ -814,7 +909,13 @@ self.onmessage = async (evt: MessageEvent<WorkerRequest>) => {
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    workerScope.postMessage({ type: "error", jobId: req.jobId, error: message });
+    const fallbackRecommended = err instanceof FallbackRecommendedError;
+    workerScope.postMessage({
+      type: "error",
+      jobId: req.jobId,
+      error: message,
+      fallbackRecommended,
+    });
   } finally {
     cancelledJobs.delete(req.jobId);
   }

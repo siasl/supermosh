@@ -39,6 +39,15 @@ import {
 const makeId = () =>
   `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
+const VIDEO_EXT_RE =
+  /\.(mp4|m4v|mov|qt|webm|mkv|avi|mts|m2ts|ts|flv|wmv|ogv|3gp|3g2|mpeg|mpg|vob|gif)$/i;
+
+const isVideoLikeFile = (file: File): boolean =>
+  file.type.startsWith("video/") ||
+  VIDEO_EXT_RE.test(file.name) ||
+  file.type === "" ||
+  file.type === "application/octet-stream";
+
 const MAX_HISTORY = 50;
 
 export const Studio = () => {
@@ -168,11 +177,18 @@ export const Studio = () => {
       targetW: number,
       targetH: number,
       forceTranscode = false,
+      sourceOverride?: File,
     ) => {
       setMedias((prev) =>
         prev.map((m) =>
           m.id === item.id
-            ? { ...m, status: "converting", progress: 0, error: "" }
+            ? {
+                ...m,
+                status: "converting",
+                statusDetail: "Worker H.264",
+                progress: 0,
+                error: "",
+              }
             : m,
         ),
       );
@@ -180,7 +196,7 @@ export const Studio = () => {
       try {
         const result = await ingestMediaInWorker(
           item.id,
-          item.file,
+          sourceOverride ?? item.file,
           targetW,
           targetH,
           decoderConfigRef.current,
@@ -190,10 +206,17 @@ export const Studio = () => {
             );
           },
           forceTranscode,
+          (stage) => {
+            setMedias((prev) =>
+              prev.map((m) =>
+                m.id === item.id ? { ...m, statusDetail: stage } : m,
+              ),
+            );
+          },
         );
 
         // If a hardware-encoded clip finishes with a different avcC description than an
-        // earlier direct-path clip, promote the hardware config and re-normalize the direct clip
+        // earlier direct/ffmpeg clip, promote the hardware config and re-normalize those clips
         // so cross-clip datamoshing always shares identical SPS/PPS parameters.
         if (
           result.mode === "hardware" &&
@@ -205,16 +228,22 @@ export const Studio = () => {
         ) {
           setDecoderConfig(result.decoderConfig);
           decoderConfigRef.current = result.decoderConfig;
-          const staleDirect = mediasRef.current.filter(
+          const staleClips = mediasRef.current.filter(
             (m) =>
               m.id !== item.id &&
               m.status === "ready" &&
-              m.ingestMode === "direct" &&
+              (m.ingestMode === "direct" || m.ingestMode === "ffmpeg") &&
               m.width === targetW &&
               m.height === targetH,
           );
-          for (const d of staleDirect) {
-            void convertMediaItem(d, targetW, targetH, true);
+          for (const d of staleClips) {
+            void convertMediaItem(
+              d,
+              targetW,
+              targetH,
+              true,
+              d.compatibleFile ?? d.file,
+            );
           }
         } else {
           setDecoderConfig((prev) => prev ?? result.decoderConfig);
@@ -225,6 +254,7 @@ export const Studio = () => {
             m.id === item.id
               ? {
                   ...m,
+                  compatibleFile: result.compatibleFile ?? m.compatibleFile,
                   poster: result.poster,
                   thumbnails: result.thumbnails,
                   pkts: result.pkts,
@@ -235,6 +265,7 @@ export const Studio = () => {
                   width: targetW,
                   height: targetH,
                   status: "ready",
+                  statusDetail: "",
                   progress: 1,
                   error: "",
                   ingestMs: result.elapsedMs,
@@ -249,7 +280,13 @@ export const Studio = () => {
         setMedias((prev) =>
           prev.map((m) =>
             m.id === item.id
-              ? { ...m, status: "error", progress: 0, error: message }
+              ? {
+                  ...m,
+                  status: "error",
+                  statusDetail: "",
+                  progress: 0,
+                  error: message,
+                }
               : m,
           ),
         );
@@ -261,7 +298,7 @@ export const Studio = () => {
   // Parallel multi-file ingest across Web Workers!
   const handleUploadFiles = useCallback(
     (files: FileList | File[]) => {
-      const list = Array.from(files).filter((f) => f.type.startsWith("video/"));
+      const list = Array.from(files).filter(isVideoLikeFile);
       if (list.length === 0) return;
 
       const created: MediaItem[] = [];

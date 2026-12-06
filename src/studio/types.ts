@@ -18,12 +18,13 @@ export type ClipEffect = "copy" | "glide" | "stretch";
 
 export type MediaStatus = "converting" | "ready" | "error";
 
-export type IngestMode = "direct" | "hardware" | "cached";
+export type IngestMode = "direct" | "hardware" | "ffmpeg" | "cached";
 
 export type MediaItem = {
   id: string;
   name: string;
   file: File;
+  compatibleFile?: File;
   url: string;
   poster: string;
   thumbnails: string[];
@@ -35,6 +36,7 @@ export type MediaItem = {
   width: number;
   height: number;
   status: MediaStatus;
+  statusDetail?: string;
   progress: number;
   error: string;
   ingestMs?: number;
