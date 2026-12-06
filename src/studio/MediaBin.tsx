@@ -1,0 +1,270 @@
+import { RefObject } from "react";
+
+import { formatSeconds } from "./engine";
+import { PlusIcon, TrashIcon, UploadIcon } from "./Icons";
+import { MediaItem } from "./types";
+
+type MediaBinProps = {
+  medias: MediaItem[];
+  projectWidth: number;
+  projectHeight: number;
+  activeSourceMediaId: string | null;
+  fileInputRef: RefObject<HTMLInputElement | null>;
+  onUploadFiles: (files: FileList | File[]) => void;
+  onSelectSourceMedia: (mediaId: string) => void;
+  onAddClipToTimeline: (mediaId: string) => void;
+  onDeleteMedia: (mediaId: string) => void;
+  onCancelConversion: (mediaId: string) => void;
+  onRetryConversion: (mediaId: string) => void;
+  onResizeAll: () => void;
+};
+
+export const MediaBin = ({
+  medias,
+  projectWidth,
+  projectHeight,
+  activeSourceMediaId,
+  fileInputRef,
+  onUploadFiles,
+  onSelectSourceMedia,
+  onAddClipToTimeline,
+  onDeleteMedia,
+  onCancelConversion,
+  onRetryConversion,
+  onResizeAll,
+}: MediaBinProps) => {
+  const anyConverting = medias.some((m) => m.status === "converting");
+  const needsResizeCount = medias.filter(
+    (m) =>
+      m.status === "ready" &&
+      (m.width !== projectWidth || m.height !== projectHeight),
+  ).length;
+
+  return (
+    <aside className="nle-panel nle-bin" aria-label="Media bin">
+      <div className="nle-panel-header">
+        <h2 className="nle-panel-title">Media Bin</h2>
+        <div className="nle-panel-header-actions">
+          <span className="nle-count-tag">
+            {medias.length} {medias.length === 1 ? "clip" : "clips"}
+          </span>
+          <button
+            type="button"
+            className="nle-btn nle-btn-sm nle-btn-accent-subtle"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={anyConverting}
+          >
+            <UploadIcon size={14} />
+            <span>Import</span>
+          </button>
+        </div>
+      </div>
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="video/*"
+        multiple
+        className="sr-only"
+        aria-label="Import video files"
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            onUploadFiles(e.target.files);
+            e.target.value = "";
+          }
+        }}
+      />
+
+      {needsResizeCount > 0 && (
+        <div className="nle-banner nle-banner-warn" role="status">
+          <span>
+            {needsResizeCount}{" "}
+            {needsResizeCount === 1 ? "clip does" : "clips do"} not match{" "}
+            {projectWidth}x{projectHeight}.
+          </span>
+          <button
+            type="button"
+            className="nle-btn nle-btn-xs"
+            onClick={onResizeAll}
+            disabled={anyConverting}
+          >
+            Match Size
+          </button>
+        </div>
+      )}
+
+      <div className="nle-bin-body">
+        {medias.length === 0 ? (
+          <div className="nle-empty-state">
+            <p className="nle-empty-title">No footage imported</p>
+            <p className="nle-empty-desc">
+              Drop MP4, WebM, or MOV files anywhere in this window, or import
+              clips to convert them to baseline H.264 for datamoshing.
+            </p>
+            <button
+              type="button"
+              className="nle-btn nle-btn-primary"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <UploadIcon size={15} />
+              <span>Import Video Files</span>
+            </button>
+          </div>
+        ) : (
+          <ul className="nle-media-list">
+            {medias.map((media) => {
+              const isSelected = media.id === activeSourceMediaId;
+              const sizeMismatch =
+                media.status === "ready" &&
+                (media.width !== projectWidth ||
+                  media.height !== projectHeight);
+
+              return (
+                <li
+                  key={media.id}
+                  className={`nle-media-card${isSelected ? " is-selected" : ""}${
+                    media.status === "error" ? " is-error" : ""
+                  }`}
+                  draggable={media.status === "ready" && !sizeMismatch}
+                  onDragStart={(e) => {
+                    if (media.status !== "ready" || sizeMismatch) {
+                      e.preventDefault();
+                      return;
+                    }
+                    e.dataTransfer.setData("application/x-supermosh-media", media.id);
+                    e.dataTransfer.effectAllowed = "copy";
+                  }}
+                >
+                  <button
+                    type="button"
+                    className="nle-media-select"
+                    onClick={() => onSelectSourceMedia(media.id)}
+                    aria-pressed={isSelected}
+                  >
+                    <div className="nle-media-thumb-wrap">
+                      {media.poster ? (
+                        <img
+                          src={media.poster}
+                          alt={`First frame of ${media.name}`}
+                          width={96}
+                          height={54}
+                          className="nle-media-thumb"
+                        />
+                      ) : (
+                        <div className="nle-media-thumb nle-media-thumb-placeholder">
+                          <span>H.264</span>
+                        </div>
+                      )}
+                      {media.status === "ready" && (
+                        <span className="nle-media-dur">
+                          {formatSeconds(media.durationSec)}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="nle-media-meta">
+                      <span className="nle-media-name" title={media.name}>
+                        {media.name}
+                      </span>
+
+                      {media.status === "converting" && (
+                        <div className="nle-media-status">
+                          <div className="nle-progress-track">
+                            <div
+                              className="nle-progress-fill"
+                              style={{
+                                width: `${Math.round(media.progress * 100)}%`,
+                              }}
+                            />
+                          </div>
+                          <span className="nle-mono nle-text-muted">
+                            Encoding H.264 {Math.round(media.progress * 100)}%
+                          </span>
+                        </div>
+                      )}
+
+                      {media.status === "ready" && (
+                        <div className="nle-media-specs nle-mono">
+                          <span>{media.pkts.length}f</span>
+                          <span>{media.keyframeIndices.length} keys</span>
+                          {sizeMismatch ? (
+                            <span className="nle-text-warn">
+                              {media.width}x{media.height}
+                            </span>
+                          ) : (
+                            <span className="nle-text-ok">
+                              {media.width}x{media.height}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {media.status === "error" && (
+                        <span className="nle-media-error">{media.error}</span>
+                      )}
+                    </div>
+                  </button>
+
+                  <div className="nle-media-actions">
+                    {media.status === "converting" ? (
+                      <button
+                        type="button"
+                        className="nle-btn nle-btn-xs"
+                        onClick={() => onCancelConversion(media.id)}
+                      >
+                        Cancel
+                      </button>
+                    ) : media.status === "error" ? (
+                      <>
+                        <button
+                          type="button"
+                          className="nle-btn nle-btn-xs"
+                          onClick={() => onRetryConversion(media.id)}
+                        >
+                          Retry
+                        </button>
+                        <button
+                          type="button"
+                          className="nle-icon-btn"
+                          onClick={() => onDeleteMedia(media.id)}
+                          aria-label={`Remove ${media.name}`}
+                        >
+                          <TrashIcon size={14} />
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="nle-icon-btn nle-icon-btn-add"
+                          onClick={() => onAddClipToTimeline(media.id)}
+                          disabled={sizeMismatch}
+                          title={
+                            sizeMismatch
+                              ? "Click Match Size before adding to timeline"
+                              : "Append clip to timeline"
+                          }
+                          aria-label={`Add ${media.name} to timeline`}
+                        >
+                          <PlusIcon size={15} />
+                        </button>
+                        <button
+                          type="button"
+                          className="nle-icon-btn"
+                          onClick={() => onDeleteMedia(media.id)}
+                          aria-label={`Remove ${media.name}`}
+                        >
+                          <TrashIcon size={14} />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+    </aside>
+  );
+};

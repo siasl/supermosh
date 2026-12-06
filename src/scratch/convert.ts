@@ -43,7 +43,7 @@ const conversion = await Conversion.init({
     forceTranscode: true,
     codec: "avc",
     // Only works for a custom build of mediabunny, else is ignored and we hope for the best
-    fullCodecString: "avc1.42c01f",
+    // fullCodecString: "avc1.42c01f",
   },
 });
 if (!conversion.isValid) throw new Error("conv is not valid");

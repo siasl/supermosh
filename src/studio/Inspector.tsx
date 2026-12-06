@@ -1,0 +1,487 @@
+import { NumberInput } from "../v3/NumberInput";
+import { findNearestDeltaFrame, formatSeconds } from "./engine";
+import {
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  DuplicateIcon,
+  SplitIcon,
+  TrashIcon,
+} from "./Icons";
+import { ClipEffect, ClipLayout, MediaItem, TimelineClip } from "./types";
+
+type InspectorProps = {
+  selectedLayout: ClipLayout | null;
+  selectedIndex: number;
+  totalClips: number;
+  medias: MediaItem[];
+  projectWidth: number;
+  projectHeight: number;
+  canSplit: boolean;
+  onUpdateClip: (clipId: string, patch: Partial<TimelineClip>) => void;
+  onMoveClip: (clipId: string, direction: -1 | 1) => void;
+  onSplitAtPlayhead: () => void;
+  onDuplicateClip: (clipId: string) => void;
+  onDeleteClip: (clipId: string) => void;
+};
+
+const EFFECT_HELP: Record<ClipEffect, string> = {
+  copy: "Plays frames from In to Out in order. Strip I-frames to bleed motion across the cut.",
+  glide:
+    "Repeats one delta frame to create a continuous pixel bloom or drift effect.",
+  stretch:
+    "Resamples frames at a custom speed. Values below 1x repeat delta frames for a sludgy smear.",
+};
+
+export const Inspector = ({
+  selectedLayout,
+  selectedIndex,
+  totalClips,
+  medias,
+  projectWidth,
+  projectHeight,
+  canSplit,
+  onUpdateClip,
+  onMoveClip,
+  onSplitAtPlayhead,
+  onDuplicateClip,
+  onDeleteClip,
+}: InspectorProps) => {
+  const validMedias = medias.filter(
+    (m) =>
+      m.status === "ready" &&
+      m.width === projectWidth &&
+      m.height === projectHeight,
+  );
+
+  return (
+    <aside className="nle-panel nle-inspector" aria-label="Clip inspector">
+      <div className="nle-panel-header">
+        <h2 className="nle-panel-title">Inspector</h2>
+        {selectedLayout && (
+          <span className="nle-count-tag nle-mono">
+            Clip {selectedIndex + 1} / {totalClips}
+          </span>
+        )}
+      </div>
+
+      <div className="nle-inspector-body">
+        {!selectedLayout ? (
+          <div className="nle-empty-state">
+            <p className="nle-empty-title">No clip selected</p>
+            <p className="nle-empty-desc">
+              Select a clip on track V1 to edit its mosh mode, trim points,
+              speed, or keyframe behavior.
+            </p>
+          </div>
+        ) : (
+          <>
+            {/* Source + Quick Actions */}
+            <div className="nle-field-group">
+              <div className="nle-field-row">
+                <label htmlFor="inspector-source" className="nle-label">
+                  Source clip
+                </label>
+                <span className="nle-mono nle-text-muted">
+                  {selectedLayout.outputFrames}f (
+                  {formatSeconds(
+                    selectedLayout.endSec - selectedLayout.startSec,
+                  )}
+                  )
+                </span>
+              </div>
+              <select
+                id="inspector-source"
+                className="nle-select"
+                value={selectedLayout.clip.mediaId}
+                onChange={(e) => {
+                  const nextMedia = validMedias.find(
+                    (m) => m.id === e.target.value,
+                  );
+                  if (!nextMedia) return;
+                  onUpdateClip(selectedLayout.clip.id, {
+                    mediaId: nextMedia.id,
+                    from: 0,
+                    to: nextMedia.pkts.length,
+                  });
+                }}
+              >
+                {validMedias.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name} ({m.pkts.length}f)
+                  </option>
+                ))}
+              </select>
+
+              <div className="nle-action-strip">
+                <button
+                  type="button"
+                  className="nle-btn nle-btn-xs"
+                  disabled={selectedIndex <= 0}
+                  onClick={() => onMoveClip(selectedLayout.clip.id, -1)}
+                  title="Move clip earlier"
+                >
+                  <ArrowLeftIcon size={13} />
+                  <span>Left</span>
+                </button>
+                <button
+                  type="button"
+                  className="nle-btn nle-btn-xs"
+                  disabled={selectedIndex >= totalClips - 1}
+                  onClick={() => onMoveClip(selectedLayout.clip.id, 1)}
+                  title="Move clip later"
+                >
+                  <span>Right</span>
+                  <ArrowRightIcon size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="nle-btn nle-btn-xs"
+                  disabled={!canSplit}
+                  onClick={onSplitAtPlayhead}
+                  title="Split clip at playhead (S)"
+                >
+                  <SplitIcon size={13} />
+                  <span>Split</span>
+                </button>
+                <button
+                  type="button"
+                  className="nle-icon-btn"
+                  onClick={() => onDuplicateClip(selectedLayout.clip.id)}
+                  aria-label="Duplicate clip"
+                  title="Duplicate clip"
+                >
+                  <DuplicateIcon size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="nle-icon-btn nle-icon-btn-danger"
+                  onClick={() => onDeleteClip(selectedLayout.clip.id)}
+                  aria-label="Delete clip"
+                  title="Delete clip (Backspace)"
+                >
+                  <TrashIcon size={14} />
+                </button>
+              </div>
+            </div>
+
+            {/* Mosh / Keyframe Behavior */}
+            <div className="nle-field-group">
+              <span className="nle-label">Keyframe handling (Mosh switch)</span>
+              {selectedIndex === 0 ? (
+                <p className="nle-help-text">
+                  First clip anchors the sequence with an initial I-frame.
+                  {selectedLayout.autoPrependedKeyframe
+                    ? " Closest preceding keyframe will be prepended automatically."
+                    : ""}
+                </p>
+              ) : (
+                <div className="nle-seg-group nle-seg-full">
+                  <button
+                    type="button"
+                    className={`nle-seg-btn${
+                      !selectedLayout.clip.keepKeys ? " is-active is-mosh" : ""
+                    }`}
+                    aria-pressed={!selectedLayout.clip.keepKeys}
+                    onClick={() =>
+                      onUpdateClip(selectedLayout.clip.id, { keepKeys: false })
+                    }
+                  >
+                    Mosh (Strip I-frames)
+                  </button>
+                  <button
+                    type="button"
+                    className={`nle-seg-btn${
+                      selectedLayout.clip.keepKeys ? " is-active" : ""
+                    }`}
+                    aria-pressed={selectedLayout.clip.keepKeys}
+                    onClick={() =>
+                      onUpdateClip(selectedLayout.clip.id, { keepKeys: true })
+                    }
+                  >
+                    Clean Cut (Keep I-frames)
+                  </button>
+                </div>
+              )}
+              {selectedIndex > 0 && (
+                <p className="nle-help-text">
+                  {selectedLayout.clip.keepKeys
+                    ? "I-frames are preserved. The image resets cleanly at this cut."
+                    : "I-frames are removed so this clip's motion vectors drag the previous image."}
+                </p>
+              )}
+            </div>
+
+            {/* Clip Effect Mode */}
+            <div className="nle-field-group">
+              <span className="nle-label">Packet mode</span>
+              <div className="nle-seg-group nle-seg-full">
+                {(
+                  [
+                    { id: "copy", label: "Play" },
+                    { id: "glide", label: "Bloom" },
+                    { id: "stretch", label: "Stretch" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`nle-seg-btn${
+                      selectedLayout.clip.effect === opt.id ? " is-active" : ""
+                    }`}
+                    aria-pressed={selectedLayout.clip.effect === opt.id}
+                    onClick={() => {
+                      const patch: Partial<TimelineClip> = { effect: opt.id };
+                      if (
+                        opt.id === "glide" &&
+                        selectedLayout.media.pkts[selectedLayout.clip.from]
+                          ?.type === "key"
+                      ) {
+                        patch.from = findNearestDeltaFrame(
+                          selectedLayout.media.pkts,
+                          selectedLayout.clip.from,
+                        );
+                      }
+                      onUpdateClip(selectedLayout.clip.id, patch);
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <p className="nle-help-text">
+                {EFFECT_HELP[selectedLayout.clip.effect]}
+              </p>
+            </div>
+
+            {/* Effect-specific controls */}
+            {selectedLayout.clip.effect === "glide" ? (
+              <div className="nle-field-group">
+                <div className="nle-field-row">
+                  <label htmlFor="inspector-bloom-frame" className="nle-label">
+                    Delta frame to repeat
+                  </label>
+                  <span className="nle-mono nle-text-muted">
+                    0 to {selectedLayout.media.pkts.length - 1}
+                  </span>
+                </div>
+                <div className="nle-slider-row">
+                  <input
+                    id="inspector-bloom-frame"
+                    type="range"
+                    className="nle-range"
+                    min={0}
+                    max={Math.max(0, selectedLayout.media.pkts.length - 1)}
+                    value={selectedLayout.clip.from}
+                    onChange={(e) =>
+                      onUpdateClip(selectedLayout.clip.id, {
+                        from: e.target.valueAsNumber,
+                      })
+                    }
+                  />
+                  <NumberInput
+                    value={selectedLayout.clip.from}
+                    min={0}
+                    max={Math.max(0, selectedLayout.media.pkts.length - 1)}
+                    onChange={(from) =>
+                      onUpdateClip(selectedLayout.clip.id, { from })
+                    }
+                  />
+                </div>
+
+                {selectedLayout.bloomIsKeyframe && (
+                  <div className="nle-inline-alert nle-banner-warn" role="alert">
+                    <span>
+                      Frame {selectedLayout.clip.from} is an I-frame. Repeating
+                      it will freeze instead of blooming.
+                    </span>
+                    <button
+                      type="button"
+                      className="nle-btn nle-btn-xs"
+                      onClick={() =>
+                        onUpdateClip(selectedLayout.clip.id, {
+                          from: findNearestDeltaFrame(
+                            selectedLayout.media.pkts,
+                            selectedLayout.clip.from,
+                          ),
+                        })
+                      }
+                    >
+                      Pick Delta Frame
+                    </button>
+                  </div>
+                )}
+
+                <div className="nle-field-row">
+                  <label htmlFor="inspector-bloom-len" className="nle-label">
+                    Bloom duration (frames)
+                  </label>
+                  <NumberInput
+                    value={selectedLayout.clip.duration}
+                    min={1}
+                    max={600}
+                    onChange={(duration) =>
+                      onUpdateClip(selectedLayout.clip.id, { duration })
+                    }
+                  />
+                </div>
+                <input
+                  id="inspector-bloom-len"
+                  type="range"
+                  className="nle-range"
+                  min={5}
+                  max={240}
+                  value={Math.min(240, selectedLayout.clip.duration)}
+                  onChange={(e) =>
+                    onUpdateClip(selectedLayout.clip.id, {
+                      duration: e.target.valueAsNumber,
+                    })
+                  }
+                />
+              </div>
+            ) : (
+              <div className="nle-field-group">
+                <div className="nle-field-row">
+                  <label htmlFor="inspector-in-frame" className="nle-label">
+                    In frame
+                  </label>
+                  <NumberInput
+                    value={selectedLayout.clip.from}
+                    min={0}
+                    max={Math.max(0, selectedLayout.clip.to - 1)}
+                    onChange={(from) =>
+                      onUpdateClip(selectedLayout.clip.id, { from })
+                    }
+                  />
+                </div>
+                <input
+                  id="inspector-in-frame"
+                  type="range"
+                  className="nle-range"
+                  min={0}
+                  max={Math.max(0, selectedLayout.clip.to - 1)}
+                  value={selectedLayout.clip.from}
+                  onChange={(e) =>
+                    onUpdateClip(selectedLayout.clip.id, {
+                      from: e.target.valueAsNumber,
+                    })
+                  }
+                />
+
+                <div className="nle-field-row">
+                  <label htmlFor="inspector-out-frame" className="nle-label">
+                    Out frame
+                  </label>
+                  <NumberInput
+                    value={selectedLayout.clip.to}
+                    min={selectedLayout.clip.from + 1}
+                    max={selectedLayout.media.pkts.length}
+                    onChange={(to) =>
+                      onUpdateClip(selectedLayout.clip.id, { to })
+                    }
+                  />
+                </div>
+                <input
+                  id="inspector-out-frame"
+                  type="range"
+                  className="nle-range"
+                  min={selectedLayout.clip.from + 1}
+                  max={selectedLayout.media.pkts.length}
+                  value={selectedLayout.clip.to}
+                  onChange={(e) =>
+                    onUpdateClip(selectedLayout.clip.id, {
+                      to: e.target.valueAsNumber,
+                    })
+                  }
+                />
+
+                {selectedLayout.clip.effect === "stretch" && (
+                  <>
+                    <div className="nle-field-row">
+                      <label htmlFor="inspector-rate" className="nle-label">
+                        Speed multiplier
+                      </label>
+                      <NumberInput
+                        value={selectedLayout.clip.rate}
+                        min={0.05}
+                        max={4}
+                        step={0.05}
+                        onChange={(rate) =>
+                          onUpdateClip(selectedLayout.clip.id, { rate })
+                        }
+                      />
+                    </div>
+                    <input
+                      id="inspector-rate"
+                      type="range"
+                      className="nle-range"
+                      min={0.1}
+                      max={3}
+                      step={0.05}
+                      value={Math.min(3, selectedLayout.clip.rate)}
+                      onChange={(e) =>
+                        onUpdateClip(selectedLayout.clip.id, {
+                          rate: e.target.valueAsNumber,
+                        })
+                      }
+                    />
+                    <div className="nle-preset-row">
+                      {[0.25, 0.5, 1.5, 2].map((r) => (
+                        <button
+                          key={r}
+                          type="button"
+                          className={`nle-btn nle-btn-xs${
+                            selectedLayout.clip.rate === r
+                              ? " nle-btn-accent-subtle"
+                              : ""
+                          }`}
+                          onClick={() =>
+                            onUpdateClip(selectedLayout.clip.id, { rate: r })
+                          }
+                        >
+                          {r}x
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* Repeat */}
+            <div className="nle-field-group">
+              <div className="nle-field-row">
+                <label htmlFor="inspector-repeat" className="nle-label">
+                  Repeat clip
+                </label>
+                <div className="nle-inline-num">
+                  <NumberInput
+                    value={selectedLayout.clip.repeat}
+                    min={1}
+                    max={50}
+                    onChange={(repeat) =>
+                      onUpdateClip(selectedLayout.clip.id, { repeat })
+                    }
+                  />
+                  <span className="nle-text-muted">times</span>
+                </div>
+              </div>
+              <input
+                id="inspector-repeat"
+                type="range"
+                className="nle-range"
+                min={1}
+                max={12}
+                value={Math.min(12, selectedLayout.clip.repeat)}
+                onChange={(e) =>
+                  onUpdateClip(selectedLayout.clip.id, {
+                    repeat: e.target.valueAsNumber,
+                  })
+                }
+              />
+            </div>
+          </>
+        )}
+      </div>
+    </aside>
+  );
+};

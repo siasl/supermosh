@@ -1,0 +1,570 @@
+import { useRef, useState } from "react";
+
+import { formatSeconds, formatTimecode } from "./engine";
+import {
+  BloomIcon,
+  DuplicateIcon,
+  SplitIcon,
+  TrashIcon,
+  ZoomInIcon,
+  ZoomOutIcon,
+} from "./Icons";
+import { ClipLayout, SequencePlan, TimelineClip } from "./types";
+
+type TimelineProps = {
+  plan: SequencePlan;
+  playheadFrame: number;
+  selectedClipId: string | null;
+  canSplit: boolean;
+  canInsertBloom: boolean;
+  onSelectClip: (clipId: string) => void;
+  onPlayheadChange: (frame: number) => void;
+  onUpdateClip: (
+    clipId: string,
+    patch: Partial<TimelineClip>,
+    recordHistory?: boolean,
+  ) => void;
+  onBeginTrim: () => void;
+  onReorderClips: (fromIndex: number, toIndex: number) => void;
+  onDropMedia: (mediaId: string, insertAtIndex?: number) => void;
+  onSplitAtPlayhead: () => void;
+  onInsertBloomAtPlayhead: () => void;
+  onDuplicateSelected: () => void;
+  onDeleteSelected: () => void;
+};
+
+type TrimDragState = {
+  clipId: string;
+  edge: "left" | "right";
+  startX: number;
+  origFrom: number;
+  origTo: number;
+  origDuration: number;
+  maxFrames: number;
+  effect: TimelineClip["effect"];
+};
+
+export const Timeline = ({
+  plan,
+  playheadFrame,
+  selectedClipId,
+  canSplit,
+  canInsertBloom,
+  onSelectClip,
+  onPlayheadChange,
+  onUpdateClip,
+  onBeginTrim,
+  onReorderClips,
+  onDropMedia,
+  onSplitAtPlayhead,
+  onInsertBloomAtPlayhead,
+  onDuplicateSelected,
+  onDeleteSelected,
+}: TimelineProps) => {
+  const [pxPerFrame, setPxPerFrame] = useState(4);
+  const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
+  const [draggingClipIndex, setDraggingClipIndex] = useState<number | null>(
+    null,
+  );
+
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const trackAreaRef = useRef<HTMLDivElement | null>(null);
+  const trimRef = useRef<TrimDragState | null>(null);
+
+  const contentFrames = Math.max(plan.totalFrames + 30, 120);
+  const trackWidth = Math.max(600, contentFrames * pxPerFrame);
+
+  const clientXToFrame = (clientX: number): number => {
+    const el = trackAreaRef.current;
+    if (!el) return 0;
+    const rect = el.getBoundingClientRect();
+    const x = Math.max(0, clientX - rect.left);
+    const rawFrame = Math.round(x / pxPerFrame);
+    return Math.max(0, Math.min(Math.max(0, plan.totalFrames - 1), rawFrame));
+  };
+
+  const handleRulerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    onPlayheadChange(clientXToFrame(e.clientX));
+  };
+
+  const handleRulerPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+    onPlayheadChange(clientXToFrame(e.clientX));
+  };
+
+  const startTrim = (
+    e: React.PointerEvent<HTMLButtonElement>,
+    item: ClipLayout,
+    edge: "left" | "right",
+  ) => {
+    e.stopPropagation();
+    e.preventDefault();
+    onBeginTrim();
+    onSelectClip(item.clip.id);
+    e.currentTarget.setPointerCapture(e.pointerId);
+    trimRef.current = {
+      clipId: item.clip.id,
+      edge,
+      startX: e.clientX,
+      origFrom: item.clip.from,
+      origTo: item.clip.to,
+      origDuration: item.clip.duration,
+      maxFrames: item.media.pkts.length,
+      effect: item.clip.effect,
+    };
+  };
+
+  const moveTrim = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const state = trimRef.current;
+    if (!state || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
+    const deltaFrames = Math.round((e.clientX - state.startX) / pxPerFrame);
+    if (state.effect === "glide") {
+      const nextDuration = Math.max(
+        5,
+        Math.min(
+          600,
+          state.origDuration +
+            (state.edge === "right" ? deltaFrames : -deltaFrames),
+        ),
+      );
+      onUpdateClip(state.clipId, { duration: nextDuration }, false);
+    } else if (state.edge === "left") {
+      const nextFrom = Math.max(
+        0,
+        Math.min(state.origTo - 1, state.origFrom + deltaFrames),
+      );
+      onUpdateClip(state.clipId, { from: nextFrom }, false);
+    } else {
+      const nextTo = Math.max(
+        state.origFrom + 1,
+        Math.min(state.maxFrames, state.origTo + deltaFrames),
+      );
+      onUpdateClip(state.clipId, { to: nextTo }, false);
+    }
+  };
+
+  const endTrim = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const state = trimRef.current;
+    if (!state) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    trimRef.current = null;
+  };
+
+  const fitToView = () => {
+    const containerW = scrollRef.current?.clientWidth ?? 800;
+    const availableW = Math.max(300, containerW - 96);
+    if (plan.totalFrames <= 0) return;
+    const ideal = Math.max(1, Math.min(14, availableW / plan.totalFrames));
+    setPxPerFrame(Number(ideal.toFixed(2)));
+  };
+
+  // Ruler tick spacing adapts to zoom
+  const tickStep =
+    pxPerFrame >= 8 ? 10 : pxPerFrame >= 4 ? 15 : pxPerFrame >= 2 ? 30 : 60;
+  const ticks: number[] = [];
+  for (let f = 0; f <= contentFrames; f += tickStep) {
+    ticks.push(f);
+  }
+
+  return (
+    <section className="nle-panel nle-timeline" aria-label="Sequence timeline">
+      {/* Timeline toolbar */}
+      <div className="nle-timeline-toolbar">
+        <div className="nle-tl-tools">
+          <button
+            type="button"
+            className="nle-btn nle-btn-xs"
+            disabled={!canSplit}
+            onClick={onSplitAtPlayhead}
+            title="Split clip at playhead (S)"
+          >
+            <SplitIcon size={14} />
+            <span>Split</span>
+          </button>
+          <button
+            type="button"
+            className="nle-btn nle-btn-xs"
+            disabled={!canInsertBloom}
+            onClick={onInsertBloomAtPlayhead}
+            title="Insert a 60-frame bloom at the playhead delta frame (B)"
+          >
+            <BloomIcon size={14} />
+            <span>Bloom Here</span>
+          </button>
+          <button
+            type="button"
+            className="nle-btn nle-btn-xs"
+            disabled={!selectedClipId}
+            onClick={onDuplicateSelected}
+            title="Duplicate selected clip"
+          >
+            <DuplicateIcon size={14} />
+            <span className="nle-hide-sm">Duplicate</span>
+          </button>
+          <button
+            type="button"
+            className="nle-btn nle-btn-xs"
+            disabled={!selectedClipId}
+            onClick={onDeleteSelected}
+            title="Delete selected clip (Backspace)"
+          >
+            <TrashIcon size={14} />
+            <span className="nle-hide-sm">Delete</span>
+          </button>
+        </div>
+
+        <div className="nle-tl-summary nle-mono">
+          <span>{plan.totalFrames} frames</span>
+          <span>{formatSeconds(plan.totalDurationSec)}</span>
+        </div>
+
+        <div className="nle-tl-zoom">
+          <button
+            type="button"
+            className="nle-icon-btn"
+            onClick={() => setPxPerFrame((z) => Math.max(1, Number((z * 0.75).toFixed(2))))}
+            aria-label="Zoom out timeline"
+          >
+            <ZoomOutIcon size={14} />
+          </button>
+          <label className="nle-zoom-slider-wrap">
+            <span className="sr-only">Timeline zoom</span>
+            <input
+              type="range"
+              min={1}
+              max={16}
+              step={0.5}
+              value={pxPerFrame}
+              onChange={(e) => setPxPerFrame(e.target.valueAsNumber)}
+              className="nle-range nle-range-compact"
+            />
+          </label>
+          <button
+            type="button"
+            className="nle-icon-btn"
+            onClick={() => setPxPerFrame((z) => Math.min(16, Number((z * 1.35).toFixed(2))))}
+            aria-label="Zoom in timeline"
+          >
+            <ZoomInIcon size={14} />
+          </button>
+          <button
+            type="button"
+            className="nle-btn nle-btn-xs"
+            onClick={fitToView}
+            disabled={plan.totalFrames === 0}
+          >
+            Fit
+          </button>
+        </div>
+      </div>
+
+      {/* Scrollable track canvas */}
+      <div className="nle-timeline-scroll" ref={scrollRef}>
+        <div className="nle-timeline-grid">
+          {/* Track labels column */}
+          <div className="nle-track-headers" aria-hidden="true">
+            <div className="nle-track-header nle-ruler-corner nle-mono">TC</div>
+            <div className="nle-track-header nle-v1-header">
+              <span className="nle-track-badge">V1</span>
+              <span className="nle-track-sub">Video</span>
+            </div>
+            <div className="nle-track-header nle-pkt-header">
+              <span className="nle-track-badge nle-track-badge-muted">PKT</span>
+              <span className="nle-track-sub">H.264</span>
+            </div>
+          </div>
+
+          {/* Horizontal ruler + tracks */}
+          <div
+            className="nle-tracks-stage"
+            ref={trackAreaRef}
+            style={{ width: `${trackWidth}px` }}
+            onDragOver={(e) => {
+              if (
+                e.dataTransfer.types.includes("application/x-supermosh-media") ||
+                e.dataTransfer.types.includes("application/x-supermosh-clip")
+              ) {
+                e.preventDefault();
+              }
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              const mediaId = e.dataTransfer.getData(
+                "application/x-supermosh-media",
+              );
+              if (mediaId) {
+                onDropMedia(mediaId, dragOverIndex ?? undefined);
+              }
+              setDragOverIndex(null);
+              setDraggingClipIndex(null);
+            }}
+          >
+            {/* Ruler */}
+            <div
+              className="nle-ruler"
+              role="slider"
+              tabIndex={0}
+              aria-label="Timeline playhead"
+              aria-valuemin={0}
+              aria-valuemax={Math.max(0, plan.totalFrames - 1)}
+              aria-valuenow={playheadFrame}
+              onPointerDown={handleRulerPointerDown}
+              onPointerMove={handleRulerPointerMove}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowRight") {
+                  e.preventDefault();
+                  onPlayheadChange(
+                    Math.min(Math.max(0, plan.totalFrames - 1), playheadFrame + (e.shiftKey ? 10 : 1)),
+                  );
+                } else if (e.key === "ArrowLeft") {
+                  e.preventDefault();
+                  onPlayheadChange(
+                    Math.max(0, playheadFrame - (e.shiftKey ? 10 : 1)),
+                  );
+                }
+              }}
+            >
+              {ticks.map((f) => (
+                <div
+                  key={f}
+                  className="nle-tick"
+                  style={{ left: `${f * pxPerFrame}px` }}
+                >
+                  <span className="nle-tick-label nle-mono">
+                    {formatTimecode(f, plan.fps)}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            {/* V1 Video Track */}
+            <div className="nle-lane nle-lane-v1">
+              {plan.clips.length === 0 ? (
+                <div className="nle-lane-empty">
+                  Drop imported clips here or click + in the Media Bin to build
+                  a sequence.
+                </div>
+              ) : (
+                plan.clips.map((item, idx) => {
+                  const leftPx = item.startFrame * pxPerFrame;
+                  const widthPx = Math.max(28, item.outputFrames * pxPerFrame);
+                  const isSelected = item.clip.id === selectedClipId;
+                  const isMoshCut = idx > 0 && !item.clip.keepKeys;
+                  const thumbCount = Math.max(1, Math.min(8, Math.floor(widthPx / 64)));
+                  const thumbs = item.media.thumbnails;
+
+                  return (
+                    <div
+                      key={item.clip.id}
+                      className={`nle-clip-block effect-${item.clip.effect}${
+                        isSelected ? " is-selected" : ""
+                      }${isMoshCut ? " is-mosh-entry" : ""}${
+                        dragOverIndex === idx ? " is-drop-target" : ""
+                      }`}
+                      style={{
+                        left: `${leftPx}px`,
+                        width: `${widthPx}px`,
+                      }}
+                      draggable
+                      onDragStart={(e) => {
+                        setDraggingClipIndex(idx);
+                        e.dataTransfer.setData(
+                          "application/x-supermosh-clip",
+                          String(idx),
+                        );
+                        e.dataTransfer.effectAllowed = "move";
+                      }}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        setDragOverIndex(idx);
+                      }}
+                      onDragLeave={() => {
+                        if (dragOverIndex === idx) setDragOverIndex(null);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const fromStr = e.dataTransfer.getData(
+                          "application/x-supermosh-clip",
+                        );
+                        const mediaId = e.dataTransfer.getData(
+                          "application/x-supermosh-media",
+                        );
+                        if (fromStr !== "") {
+                          const fromIdx = Number(fromStr);
+                          if (!isNaN(fromIdx) && fromIdx !== idx) {
+                            onReorderClips(fromIdx, idx);
+                          }
+                        } else if (mediaId) {
+                          onDropMedia(mediaId, idx);
+                        }
+                        setDragOverIndex(null);
+                        setDraggingClipIndex(null);
+                      }}
+                      onDragEnd={() => {
+                        setDragOverIndex(null);
+                        setDraggingClipIndex(null);
+                      }}
+                      data-dragging={draggingClipIndex === idx ? "true" : undefined}
+                    >
+                      {/* Clickable seam button between clip idx-1 and clip idx */}
+                      {idx > 0 && (
+                        <button
+                          type="button"
+                          className={`nle-seam-toggle ${
+                            item.clip.keepKeys ? "is-cut" : "is-mosh"
+                          }`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onUpdateClip(item.clip.id, {
+                              keepKeys: !item.clip.keepKeys,
+                            });
+                          }}
+                          title={
+                            item.clip.keepKeys
+                              ? "Clean cut (I-frames kept). Click to strip I-frames and datamosh."
+                              : "Mosh seam (I-frames stripped). Click to restore clean cut."
+                          }
+                          aria-label={
+                            item.clip.keepKeys
+                              ? `Toggle seam before ${item.media.name} to mosh`
+                              : `Toggle seam before ${item.media.name} to clean cut`
+                          }
+                        >
+                          {item.clip.keepKeys ? "CUT" : "MOSH"}
+                        </button>
+                      )}
+
+                      {/* Filmstrip background */}
+                      {thumbs.length > 0 && (
+                        <div className="nle-filmstrip" aria-hidden="true">
+                          {Array.from({ length: thumbCount }, (_, tIdx) => {
+                            const srcIdx = Math.min(
+                              thumbs.length - 1,
+                              Math.floor((tIdx / Math.max(1, thumbCount)) * thumbs.length),
+                            );
+                            return (
+                              <img
+                                key={tIdx}
+                                src={thumbs[srcIdx]}
+                                alt=""
+                                width={64}
+                                height={36}
+                                className="nle-filmstrip-frame"
+                              />
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {/* Main clip button for selection + scrubbing */}
+                      <button
+                        type="button"
+                        className="nle-clip-body"
+                        onClick={(e) => {
+                          onSelectClip(item.clip.id);
+                          onPlayheadChange(clientXToFrame(e.clientX));
+                        }}
+                        aria-pressed={isSelected}
+                      >
+                        <span className="nle-clip-title">{item.media.name}</span>
+                        <span className="nle-clip-tags nle-mono">
+                          {item.clip.effect === "glide" && (
+                            <span className="nle-clip-badge is-bloom">
+                              BLOOM f{item.clip.from}
+                            </span>
+                          )}
+                          {item.clip.effect === "stretch" && (
+                            <span className="nle-clip-badge is-stretch">
+                              {item.clip.rate}x
+                            </span>
+                          )}
+                          {item.clip.repeat > 1 && (
+                            <span className="nle-clip-badge">
+                              x{item.clip.repeat}
+                            </span>
+                          )}
+                          <span className="nle-clip-frames">
+                            {item.outputFrames}f
+                          </span>
+                        </span>
+                      </button>
+
+                      {/* Trim handles */}
+                      <button
+                        type="button"
+                        className="nle-trim-handle nle-trim-left"
+                        aria-label={`Trim start of ${item.media.name}`}
+                        onPointerDown={(e) => startTrim(e, item, "left")}
+                        onPointerMove={moveTrim}
+                        onPointerUp={endTrim}
+                        onPointerCancel={endTrim}
+                      />
+                      <button
+                        type="button"
+                        className="nle-trim-handle nle-trim-right"
+                        aria-label={`Trim end of ${item.media.name}`}
+                        onPointerDown={(e) => startTrim(e, item, "right")}
+                        onPointerMove={moveTrim}
+                        onPointerUp={endTrim}
+                        onPointerCancel={endTrim}
+                      />
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* PKT H.264 Packet Ribbon */}
+            <div className="nle-lane nle-lane-pkt" aria-hidden="true">
+              {plan.clips.map((item) => {
+                const leftPx = item.startFrame * pxPerFrame;
+                const widthPx = Math.max(8, item.outputFrames * pxPerFrame);
+                return (
+                  <div
+                    key={item.clip.id}
+                    className={`nle-pkt-span${
+                      item.clip.effect === "glide" ? " is-bloom-span" : ""
+                    }`}
+                    style={{ left: `${leftPx}px`, width: `${widthPx}px` }}
+                  >
+                    {item.keptKeyframeOffsets.map((offset, kIdx) => (
+                      <span
+                        key={`k-${kIdx}`}
+                        className="nle-pkt-marker is-kept"
+                        style={{ left: `${offset * pxPerFrame}px` }}
+                        title="Active I-frame (Keyframe)"
+                      />
+                    ))}
+                    {item.strippedKeyframeOffsets.map((offset, sIdx) => (
+                      <span
+                        key={`s-${sIdx}`}
+                        className="nle-pkt-marker is-stripped"
+                        style={{ left: `${offset * pxPerFrame}px` }}
+                        title="Stripped I-frame (Mosh bleed point)"
+                      />
+                    ))}
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Playhead */}
+            <div
+              className="nle-playhead"
+              style={{ left: `${playheadFrame * pxPerFrame}px` }}
+              aria-hidden="true"
+            >
+              <div className="nle-playhead-head" />
+              <div className="nle-playhead-line" />
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+};
