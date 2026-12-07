@@ -94,7 +94,7 @@ const activeWorkers = new Map<string, Worker>();
 const cancelledPoolJobs = new Set<string>();
 
 const makeCacheKey = (file: File, width: number, height: number) =>
-  `${file.name}:${file.size}:${file.lastModified}:${width}x${height}`;
+  `v2-1ref:${file.name}:${file.size}:${file.lastModified}:${width}x${height}`;
 
 const createWorker = () =>
   new Worker(new URL("./mediaWorker.ts", import.meta.url), {

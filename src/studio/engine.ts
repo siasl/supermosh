@@ -79,8 +79,8 @@ export const findNearestDeltaFrame = (
 };
 
 /**
- * Picks the highest-motion P-frame (largest delta packet payload) inside [from, to)
- * so a Bloom Cut transition pulls strong motion vectors into the outgoing clip.
+ * Picks a strong-motion P-frame inside [from, to) while avoiding post-keyframe frames
+ * and pure-intra scene-cut outliers (which freeze instead of blooming when repeated).
  */
 export const findHighMotionDeltaFrame = (
   pkts: MoshPacket[],
@@ -90,17 +90,31 @@ export const findHighMotionDeltaFrame = (
   if (pkts.length === 0) return 0;
   const start = Math.max(0, Math.min(from, pkts.length - 1));
   const end = Math.max(start + 1, Math.min(to, pkts.length));
-  const searchEnd = Math.min(end, start + 90);
+  const searchEnd = Math.min(end, start + 120);
 
-  let bestIdx = -1;
-  let bestBytes = -1;
+  const candidates: { idx: number; bytes: number }[] = [];
+  let framesSinceKey = 99;
   for (let i = start; i < searchEnd; i++) {
-    if (pkts[i].type === "delta" && pkts[i].data.byteLength > bestBytes) {
-      bestBytes = pkts[i].data.byteLength;
-      bestIdx = i;
+    if (pkts[i].type === "key") {
+      framesSinceKey = 0;
+      continue;
     }
+    framesSinceKey++;
+    // Skip first 3 frames right after a keyframe (often intra-heavy recovery frames)
+    if (framesSinceKey <= 3) continue;
+    candidates.push({ idx: i, bytes: pkts[i].data.byteLength });
   }
-  if (bestIdx !== -1) return bestIdx;
+
+  if (candidates.length > 0) {
+    // Sort by payload size and pick ~80th percentile: strong motion vectors, avoids huge intra-block outliers
+    candidates.sort((a, b) => a.bytes - b.bytes);
+    const targetPos = Math.min(
+      candidates.length - 1,
+      Math.floor(candidates.length * 0.8),
+    );
+    return candidates[targetPos].idx;
+  }
+
   return findNearestDeltaFrame(pkts, start);
 };
 

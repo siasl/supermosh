@@ -146,7 +146,9 @@ const pickEncoderConfig = async (
   height: number,
 ): Promise<VideoEncoderConfig> => {
   const pixels = width * height;
-  // Uniform level + 30fps encoder config per resolution so cross-clip SPS/PPS (avcC) match identically
+  // Uniform level + 30fps encoder config per resolution so cross-clip SPS/PPS (avcC) match identically.
+  // Prefer software OpenH264 first because it encodes true single-reference (max_num_ref_frames=1)
+  // Constrained Baseline H.264, which blooms cleanly and avoids macOS VideoToolbox's 5-ref DPB errors.
   const levelHex = pixels > 2_097_152 ? "33" : "2a";
   const bitrate = Math.max(
     2_000_000,
@@ -156,32 +158,22 @@ const pickEncoderConfig = async (
 
   const candidates: VideoEncoderConfig[] = [
     {
-      codec: `avc1.42c0${levelHex}`,
-      width,
-      height,
-      bitrate,
-      framerate,
-      hardwareAcceleration: "prefer-hardware",
-      latencyMode: "realtime",
-      avc: { format: "avc" },
-    },
-    {
-      codec: `avc1.42e0${levelHex}`,
-      width,
-      height,
-      bitrate,
-      framerate,
-      hardwareAcceleration: "prefer-hardware",
-      latencyMode: "realtime",
-      avc: { format: "avc" },
-    },
-    {
       codec: `avc1.4200${levelHex}`,
       width,
       height,
       bitrate,
       framerate,
-      hardwareAcceleration: "no-preference",
+      hardwareAcceleration: "prefer-software",
+      latencyMode: "realtime",
+      avc: { format: "avc" },
+    },
+    {
+      codec: `avc1.42c0${levelHex}`,
+      width,
+      height,
+      bitrate,
+      framerate,
+      hardwareAcceleration: "prefer-software",
       latencyMode: "realtime",
       avc: { format: "avc" },
     },
@@ -196,12 +188,22 @@ const pickEncoderConfig = async (
       avc: { format: "avc" },
     },
     {
-      codec: `avc1.4d40${levelHex}`,
+      codec: `avc1.42e0${levelHex}`,
       width,
       height,
       bitrate,
       framerate,
       hardwareAcceleration: "prefer-hardware",
+      latencyMode: "realtime",
+      avc: { format: "avc" },
+    },
+    {
+      codec: `avc1.4d40${levelHex}`,
+      width,
+      height,
+      bitrate,
+      framerate,
+      hardwareAcceleration: "no-preference",
       latencyMode: "realtime",
       avc: { format: "avc" },
     },
@@ -443,9 +445,8 @@ const handleIngest = async (req: IngestRequest) => {
     }
   }
 
-  // Pipelined Hardware WebCodecs Transcode Path (Zero intermediate MP4 mux/demux!)
+  // Pipelined WebCodecs Transcode Path (GPU decode + single-ref Baseline H.264 encode, 1 keyframe at frame 0!)
   const encoderConfig = await pickEncoderConfig(width, height);
-  const keyFrameEvery = Math.max(24, Math.round(estimatedFps * 2));
 
   const encodedPackets: RawPacketInput[] = [];
   let outputDecoderConfig: VideoDecoderConfig | null = null;
@@ -529,7 +530,9 @@ const handleIngest = async (req: IngestRequest) => {
         }
 
         const tsSec = frame.timestamp / 1_000_000;
-        const isKey = decodedFrameIndex % keyFrameEvery === 0;
+        // Single I-frame at frame 0 only (matching Supermosh V2 -g 99999999) so stripping I-frames
+        // never triggers mid-clip frame_num resets or post-IDR intra-macroblock bloom freezes.
+        const isKey = decodedFrameIndex === 0;
         decodedFrameIndex++;
 
         const shouldCaptureThumb =

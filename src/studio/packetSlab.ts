@@ -109,12 +109,31 @@ export const areDescriptionsEqual = (
   return true;
 };
 
+export const deriveAvcCodecFromDescription = (
+  codec: string,
+  desc: Uint8Array | null,
+): string => {
+  if (
+    desc &&
+    desc.byteLength >= 4 &&
+    desc[0] === 0x01 &&
+    /^avc[13]\./i.test(codec)
+  ) {
+    const hex = (n: number) => n.toString(16).padStart(2, "0");
+    return `avc1.${hex(desc[1])}${hex(desc[2])}${hex(desc[3])}`;
+  }
+  return codec;
+};
+
 export const cloneDecoderConfig = (
   config: VideoDecoderConfig,
 ): VideoDecoderConfig => {
   const desc = toDescriptionBytes(config.description);
+  const descCopy = desc ? desc.slice() : null;
+  const codec = deriveAvcCodecFromDescription(config.codec, descCopy);
   return {
     ...config,
-    ...(desc ? { description: desc.slice() } : {}),
+    codec,
+    ...(descCopy ? { description: descCopy } : {}),
   };
 };

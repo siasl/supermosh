@@ -127,6 +127,8 @@ export class LiveMoshDecoder {
   private playbackFrameCounter = 0;
 
   private recentFed: PacketDebugInfo[] = [];
+  private poisonIndices = new Set<number>();
+  private loggedErrors = new Set<string>();
 
   private lastRequest: {
     stream: DecodableStream;
@@ -335,6 +337,7 @@ export class LiveMoshDecoder {
         error: (err) => {
           const prevMode = this.accelMode;
           const diag = this.buildDiagnosticPayload(err, prevMode);
+          const failedIdx = diag.failedFrameIndex;
 
           this.fedQueue.length = 0;
           this.tsToIdx.clear();
@@ -387,13 +390,50 @@ export class LiveMoshDecoder {
             return;
           }
 
-          console.error(
-            "[Supermosh LiveMoshDecoder] Decode error (details below):",
-            diag,
-          );
+          // If a specific delta packet poisoned the decoder, mark it skipped for this stream version
+          // so playback rolls cleanly past it instead of looping 30 errors/sec.
+          if (
+            failedIdx > 0 &&
+            diag.currentPacket?.type === "delta" &&
+            !this.poisonIndices.has(failedIdx) &&
+            this.poisonIndices.size < 32
+          ) {
+            this.poisonIndices.add(failedIdx);
+            const errKey = `${this.streamVersion}:${failedIdx}:${diag.errorName}`;
+            if (!this.loggedErrors.has(errKey)) {
+              this.loggedErrors.add(errKey);
+              console.warn(
+                `[Supermosh LiveMoshDecoder] Skipping corrupt delta packet at frame ${failedIdx} to keep playback running.`,
+                diag,
+              );
+            }
+            if (!this.disposed && this.lastRequest) {
+              const retry = this.lastRequest;
+              queueMicrotask(() => {
+                if (!this.disposed) {
+                  this.requestFrame(
+                    retry.stream,
+                    retry.config,
+                    retry.targetIdx,
+                    retry.playbackMode,
+                  );
+                }
+              });
+            }
+            return;
+          }
+
+          const errKey = `${this.streamVersion}:${failedIdx}:${diag.errorName}`;
+          if (!this.loggedErrors.has(errKey)) {
+            this.loggedErrors.add(errKey);
+            console.error(
+              "[Supermosh LiveMoshDecoder] Decode error (details below):",
+              diag,
+            );
+          }
           const msg = err instanceof Error ? err.message : String(err);
           this.onDecodeError?.(
-            `Frame ${diag.failedFrameIndex}: ${msg} (full trace in DevTools Console)`,
+            `Frame ${failedIdx}: ${msg} (full trace in DevTools Console)`,
           );
         },
       });
@@ -438,6 +478,10 @@ export class LiveMoshDecoder {
       this.decoder.state !== "configured"
     ) {
       return false;
+    }
+    if (this.poisonIndices.has(index)) {
+      this.lastFedIdx = index;
+      return true;
     }
     const chunk = stream.getChunk(index);
     if (!chunk) return true;
@@ -557,6 +601,8 @@ export class LiveMoshDecoder {
     try {
       if (this.streamVersion !== stream.version || this.decoderConfig !== config) {
         this.clearFrameCache();
+        this.poisonIndices.clear();
+        this.loggedErrors.clear();
       }
 
       const sameStream =
