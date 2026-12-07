@@ -143,21 +143,15 @@ const postProgress = (jobId: string, progress: number) => {
 const pickEncoderConfig = async (
   width: number,
   height: number,
-  framerate: number,
 ): Promise<VideoEncoderConfig> => {
   const pixels = width * height;
-  // Level 5.2 (0x34) for 4K or >60fps HD, Level 5.1 (0x33) fallback, Level 4.2 (0x2a) for <=1080p60
-  const levelHex =
-    pixels > 2_097_152 || (pixels > 921_600 && framerate > 60)
-      ? "34"
-      : pixels > 2_097_152
-        ? "33"
-        : "2a";
-  const fallbackLevelHex = pixels > 2_097_152 ? "33" : "2a";
+  // Uniform level + 30fps encoder config per resolution so cross-clip SPS/PPS (avcC) match identically
+  const levelHex = pixels > 2_097_152 ? "33" : "2a";
   const bitrate = Math.max(
     2_000_000,
     Math.min(18_000_000, Math.round(pixels * 5.5)),
   );
+  const framerate = 30;
 
   const candidates: VideoEncoderConfig[] = [
     {
@@ -170,56 +164,42 @@ const pickEncoderConfig = async (
       latencyMode: "realtime",
       avc: { format: "avc" },
     },
-    ...(levelHex !== fallbackLevelHex
-      ? [
-          {
-            codec: `avc1.42c0${fallbackLevelHex}`,
-            width,
-            height,
-            bitrate,
-            framerate: Math.min(60, framerate),
-            hardwareAcceleration: "prefer-hardware" as const,
-            latencyMode: "realtime" as const,
-            avc: { format: "avc" as const },
-          },
-        ]
-      : []),
     {
-      codec: `avc1.42e0${fallbackLevelHex}`,
+      codec: `avc1.42e0${levelHex}`,
       width,
       height,
       bitrate,
-      framerate: Math.min(60, framerate),
+      framerate,
       hardwareAcceleration: "prefer-hardware",
       latencyMode: "realtime",
       avc: { format: "avc" },
     },
     {
-      codec: `avc1.4200${fallbackLevelHex}`,
+      codec: `avc1.4200${levelHex}`,
       width,
       height,
       bitrate,
-      framerate: Math.min(60, framerate),
+      framerate,
       hardwareAcceleration: "no-preference",
       latencyMode: "realtime",
       avc: { format: "avc" },
     },
     {
-      codec: `avc1.42c0${fallbackLevelHex}`,
+      codec: `avc1.42c0${levelHex}`,
       width,
       height,
       bitrate,
-      framerate: Math.min(60, framerate),
+      framerate,
       hardwareAcceleration: "no-preference",
       latencyMode: "quality",
       avc: { format: "avc" },
     },
     {
-      codec: `avc1.4d40${fallbackLevelHex}`,
+      codec: `avc1.4d40${levelHex}`,
       width,
       height,
       bitrate,
-      framerate: Math.min(60, framerate),
+      framerate,
       hardwareAcceleration: "prefer-hardware",
       latencyMode: "realtime",
       avc: { format: "avc" },
@@ -463,7 +443,7 @@ const handleIngest = async (req: IngestRequest) => {
   }
 
   // Pipelined Hardware WebCodecs Transcode Path (Zero intermediate MP4 mux/demux!)
-  const encoderConfig = await pickEncoderConfig(width, height, estimatedFps);
+  const encoderConfig = await pickEncoderConfig(width, height);
   const keyFrameEvery = Math.max(24, Math.round(estimatedFps * 2));
 
   const encodedPackets: RawPacketInput[] = [];
@@ -864,9 +844,11 @@ const handleBake = async (req: BakeRequest) => {
 
   decoder.addEventListener("dequeue", notifyDequeue);
 
+  // Use tolerant software H.264 decoder for moshed bitstreams during Bake so VideoToolbox
+  // does not abort export on stripped I-frames or cross-clip frame_num gaps (encode stays GPU HW!)
   decoder.configure({
     ...decoderConfig,
-    hardwareAcceleration: "prefer-hardware",
+    hardwareAcceleration: "prefer-software",
   });
 
   const total = packets.length;

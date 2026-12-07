@@ -1,12 +1,85 @@
+export type PacketDebugInfo = {
+  index: number;
+  clipId?: string;
+  clipName?: string;
+  clipEffect?: string;
+  clipKeepKeys?: boolean;
+  sourceFrame?: number;
+  type: "key" | "delta";
+  byteLength: number;
+  nalTypes: string[];
+  configMatchesProject?: boolean;
+};
+
 export type DecodableStream = {
   version: number;
   length: number;
   prevKeyIndex: Int32Array;
   getChunk: (index: number) => EncodedVideoChunk | null;
+  getDebugInfo?: (index: number) => PacketDebugInfo | null;
 };
 
 const MAX_CACHE_BYTES = 120 * 1024 * 1024;
 const MAX_CACHE_FRAMES = 96;
+
+const NAL_NAMES: Record<number, string> = {
+  1: "SLICE(1)",
+  2: "DPA(2)",
+  3: "DPB(3)",
+  4: "DPC(4)",
+  5: "IDR(5)",
+  6: "SEI(6)",
+  7: "SPS(7)",
+  8: "PPS(8)",
+  9: "AUD(9)",
+  12: "FILLER(12)",
+};
+
+export const parseAvccNalTypes = (data: Uint8Array): string[] => {
+  const out: string[] = [];
+  let offset = 0;
+  while (offset + 5 <= data.byteLength && out.length < 8) {
+    const len =
+      ((data[offset] << 24) >>> 0) |
+      (data[offset + 1] << 16) |
+      (data[offset + 2] << 8) |
+      data[offset + 3];
+    if (len <= 0 || offset + 4 + len > data.byteLength) {
+      // Fallback: check Annex-B start code 00 00 00 01 or 00 00 01
+      if (
+        data[0] === 0 &&
+        data[1] === 0 &&
+        (data[2] === 1 || (data[2] === 0 && data[3] === 1))
+      ) {
+        const hdr = data[2] === 1 ? data[3] : data[4];
+        const t = hdr & 0x1f;
+        out.push(`ANNEXB:${NAL_NAMES[t] ?? `NAL(${t})`}`);
+      } else {
+        out.push(`RAW(len=${len})`);
+      }
+      break;
+    }
+    const nalType = data[offset + 4] & 0x1f;
+    out.push(NAL_NAMES[nalType] ?? `NAL(${nalType})`);
+    offset += 4 + len;
+  }
+  return out;
+};
+
+const toHexPreview = (
+  desc: AllowSharedBufferSource | undefined,
+  maxBytes = 32,
+): string => {
+  if (!desc) return "(none)";
+  const bytes = ArrayBuffer.isView(desc)
+    ? new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength)
+    : new Uint8Array(desc);
+  const slice = bytes.subarray(0, Math.min(bytes.byteLength, maxBytes));
+  const hex = Array.from(slice, (b) => b.toString(16).padStart(2, "0")).join(" ");
+  return bytes.byteLength > maxBytes
+    ? `${hex} ... (${bytes.byteLength}B)`
+    : `${hex} (${bytes.byteLength}B)`;
+};
 
 const sanitizeDecoderConfig = (
   config: VideoDecoderConfig,
@@ -23,20 +96,20 @@ const sanitizeDecoderConfig = (
       ? { displayAspectHeight: config.displayAspectHeight }
       : {}),
     ...(config.description ? { description: config.description } : {}),
-    hardwareAcceleration: useHardware ? "prefer-hardware" : "no-preference",
+    // Use true "prefer-software" fallback (Chrome "no-preference" still picks strict macOS VideoToolbox!)
+    hardwareAcceleration: useHardware ? "prefer-hardware" : "prefer-software",
     ...(useHardware ? { optimizeForLatency: true } : {}),
   };
   return clean;
 };
 
 /**
- * Hardware-accelerated real-time WebCodecs canvas decoder with LRU frame cache.
- * - Enforces W3C WebCodecs [[key chunk required]] after configure() and flush()
- *   so resuming playback after a paused scrub/flush never throws DataError.
- * - Tolerates macOS VideoToolbox 1-3 frame pipeline latency during playback by
- *   drawing every sequential frame >= minDrawIdx.
- * - Uses timestamp-indexed matching so dropped/corrupt moshed packets never drift.
- * - Automatically falls back from hardware to software decode and retries once.
+ * Real-time WebCodecs canvas decoder with LRU frame cache & tolerant software fallback.
+ * - Enforces W3C WebCodecs [[key chunk required]] after configure() and flush().
+ * - Tolerates macOS VideoToolbox 1-3 frame pipeline latency during playback.
+ * - Logs full packet/NAL/seam diagnostics to console on any decode error.
+ * - Automatically falls back to Chrome's tolerant FFmpeg software decoder ("prefer-software")
+ *   when strict hardware VideoToolbox rejects a moshed seam or frame_num gap.
  */
 export class LiveMoshDecoder {
   private canvas: HTMLCanvasElement;
@@ -53,6 +126,8 @@ export class LiveMoshDecoder {
   private minDrawIdx = 0;
   private isPlaybackMode = false;
   private playbackFrameCounter = 0;
+
+  private recentFed: PacketDebugInfo[] = [];
 
   private lastRequest: {
     stream: DecodableStream;
@@ -93,6 +168,42 @@ export class LiveMoshDecoder {
   public isCatchingUp(): boolean {
     if (!this.decoder || this.decoder.state !== "configured") return false;
     return this.decoder.decodeQueueSize > 8;
+  }
+
+  private buildDiagnosticPayload(err: unknown, mode: string) {
+    const req = this.lastRequest;
+    const failedIdx = this.lastFedIdx >= 0 ? this.lastFedIdx : this.drawTargetIdx;
+    const prevKey =
+      req && failedIdx >= 0 && req.stream.prevKeyIndex[failedIdx] !== undefined
+        ? req.stream.prevKeyIndex[failedIdx]
+        : 0;
+    const currentPacket =
+      req?.stream.getDebugInfo?.(failedIdx) ??
+      this.recentFed[this.recentFed.length - 1] ??
+      null;
+
+    return {
+      errorName: err instanceof Error ? err.name : typeof err,
+      errorMessage: err instanceof Error ? err.message : String(err),
+      decoderAcceleration: mode,
+      playbackMode: this.isPlaybackMode,
+      streamVersion: this.streamVersion,
+      failedFrameIndex: failedIdx,
+      drawTargetIdx: this.drawTargetIdx,
+      lastDrawnIdx: this.lastDrawnIdx,
+      prevKeyIndex: prevKey,
+      framesSinceKeyframe: Math.max(0, failedIdx - prevKey),
+      currentPacket,
+      decoderConfig: this.decoderConfig
+        ? {
+            codec: this.decoderConfig.codec,
+            codedWidth: this.decoderConfig.codedWidth,
+            codedHeight: this.decoderConfig.codedHeight,
+            descriptionHex: toHexPreview(this.decoderConfig.description),
+          }
+        : null,
+      recentFedPackets: [...this.recentFed],
+    };
   }
 
   private clearFrameCache() {
@@ -165,6 +276,7 @@ export class LiveMoshDecoder {
       this.decoder = null;
       this.fedQueue.length = 0;
       this.tsToIdx.clear();
+      this.recentFed.length = 0;
       this.lastFedIdx = -1;
       this.keyRequired = true;
     }
@@ -222,24 +334,34 @@ export class LiveMoshDecoder {
           }
         },
         error: (err) => {
+          const wasHardware = this.useHardware;
+          const diag = this.buildDiagnosticPayload(
+            err,
+            wasHardware ? "prefer-hardware" : "prefer-software",
+          );
+
           this.fedQueue.length = 0;
           this.tsToIdx.clear();
           this.lastFedIdx = -1;
           this.keyRequired = true;
-          const wasHardware = this.useHardware;
           this.useHardware = false;
           if (this.targetResolve) {
             const fn = this.targetResolve;
             this.targetResolve = null;
             fn();
           }
-          // Automatically retry once in software mode so canvas doesn't stay black
+
+          // Automatically switch to tolerant software decoder ("prefer-software") and retry once
           if (
             wasHardware &&
             !this.disposed &&
             this.lastRequest &&
             this.retriedSoftwareForVersion !== this.lastRequest.stream.version
           ) {
+            console.warn(
+              "[Supermosh LiveMoshDecoder] Hardware decoder hit a seam error; switching to tolerant software H.264 decoder (prefer-software).",
+              diag,
+            );
             this.retriedSoftwareForVersion = this.lastRequest.stream.version;
             const retry = this.lastRequest;
             queueMicrotask(() => {
@@ -254,8 +376,14 @@ export class LiveMoshDecoder {
             });
             return;
           }
+
+          console.error(
+            "[Supermosh LiveMoshDecoder] Decode error (details below):",
+            diag,
+          );
+          const msg = err instanceof Error ? err.message : String(err);
           this.onDecodeError?.(
-            err instanceof Error ? err.message : String(err),
+            `Frame ${diag.failedFrameIndex}: ${msg} (full trace in DevTools Console)`,
           );
         },
       });
@@ -266,7 +394,11 @@ export class LiveMoshDecoder {
       this.keyRequired = true;
       try {
         this.decoder.configure(sanitizeDecoderConfig(config, this.useHardware));
-      } catch {
+      } catch (cfgErr) {
+        console.warn(
+          "[Supermosh LiveMoshDecoder] Hardware configure failed; falling back to prefer-software.",
+          cfgErr,
+        );
         this.useHardware = false;
         this.decoder.configure(sanitizeDecoderConfig(config, false));
       }
@@ -287,6 +419,16 @@ export class LiveMoshDecoder {
       return false;
     }
     try {
+      const dbg = stream.getDebugInfo?.(index) ?? {
+        index,
+        type: chunk.type,
+        byteLength: chunk.byteLength,
+        nalTypes: [],
+      };
+      this.recentFed.push(dbg);
+      if (this.recentFed.length > 12) {
+        this.recentFed.shift();
+      }
       this.fedQueue.push(index);
       this.tsToIdx.set(chunk.timestamp, index);
       if (this.tsToIdx.size > 512) {
@@ -299,7 +441,15 @@ export class LiveMoshDecoder {
         this.keyRequired = false;
       }
       return true;
-    } catch {
+    } catch (err) {
+      const diag = this.buildDiagnosticPayload(
+        err,
+        this.useHardware ? "prefer-hardware" : "prefer-software",
+      );
+      console.warn(
+        "[Supermosh LiveMoshDecoder] Synchronous decode() exception; resetting decoder from keyframe.",
+        diag,
+      );
       this.keyRequired = true;
       this.lastFedIdx = -1;
       return false;
@@ -508,6 +658,7 @@ export class LiveMoshDecoder {
     this.targetResolve?.();
     this.targetResolve = null;
     this.tsToIdx.clear();
+    this.recentFed.length = 0;
     this.clearFrameCache();
     if (this.decoder) {
       try {

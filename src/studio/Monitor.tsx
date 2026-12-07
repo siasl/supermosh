@@ -16,7 +16,12 @@ import {
   StepBackIcon,
   StepForwardIcon,
 } from "./Icons";
-import { type DecodableStream, LiveMoshDecoder } from "./liveDecoder";
+import {
+  type DecodableStream,
+  LiveMoshDecoder,
+  parseAvccNalTypes,
+} from "./liveDecoder";
+import { areDescriptionsEqual } from "./packetSlab";
 import type { MediaItem, MonitorMode, SequencePlan } from "./types";
 
 type MonitorProps = {
@@ -63,9 +68,11 @@ export const Monitor = ({
   const [sourceIn, setSourceIn] = useState(0);
   const [sourceOut, setSourceOut] = useState(60);
 
-  // Build O(1) DecodableStream for Program (strict monotonic index timestamps for zero queue drift!)
+  // Build O(1) DecodableStream for Program (strict monotonic index timestamps + rich console debug info)
   const programStream = useMemo<DecodableStream>(() => {
     const packets = plan.packets;
+    const clipById = new Map(plan.clips.map((cl) => [cl.clip.id, cl]));
+    const projectDesc = decoderConfig?.description;
     return {
       version: plan.version,
       length: packets.length,
@@ -80,8 +87,31 @@ export const Monitor = ({
           data: ref.pkt.data,
         });
       },
+      getDebugInfo: (i: number) => {
+        const ref = packets[i];
+        if (!ref) return null;
+        const layout = clipById.get(ref.clipId);
+        return {
+          index: i,
+          clipId: ref.clipId,
+          clipName: layout?.media.name,
+          clipEffect: layout?.clip.effect,
+          clipKeepKeys: layout?.clip.keepKeys,
+          sourceFrame: ref.sourceFrame,
+          type: ref.keptKeyframe ? "key" : "delta",
+          byteLength: ref.pkt.data.byteLength,
+          nalTypes: parseAvccNalTypes(ref.pkt.data),
+          configMatchesProject:
+            projectDesc && layout?.media.decoderConfig?.description
+              ? areDescriptionsEqual(
+                  projectDesc,
+                  layout.media.decoderConfig.description,
+                )
+              : undefined,
+        };
+      },
     };
-  }, [plan]);
+  }, [plan, decoderConfig]);
 
   // Build O(1) DecodableStream for Source clip scrubbing
   const sourceStream = useMemo<DecodableStream | null>(() => {
@@ -103,8 +133,20 @@ export const Monitor = ({
           data: pkt.data,
         });
       },
+      getDebugInfo: (i: number) => {
+        const pkt = pkts[i];
+        if (!pkt) return null;
+        return {
+          index: i,
+          clipName: sourceMedia.name,
+          sourceFrame: i,
+          type: pkt.type,
+          byteLength: pkt.data.byteLength,
+          nalTypes: parseAvccNalTypes(pkt.data),
+        };
+      },
     };
-  }, [sourceMedia?.id, sourceMedia?.pkts]);
+  }, [sourceMedia?.id, sourceMedia?.name, sourceMedia?.pkts]);
 
   // Reset source marks when switching source clip
   useEffect(() => {
