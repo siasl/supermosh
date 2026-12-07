@@ -5,16 +5,17 @@ export type DecodableStream = {
   getChunk: (index: number) => EncodedVideoChunk | null;
 };
 
-const MAX_CACHE_BYTES = 140 * 1024 * 1024;
+const MAX_CACHE_BYTES = 120 * 1024 * 1024;
 const MAX_CACHE_FRAMES = 96;
 
 /**
  * Hardware-accelerated real-time WebCodecs canvas decoder with LRU frame cache.
- * - Cached frame hit (backward scrub / short loop): <0.2ms direct ImageBitmap blit.
- * - Sequential forward playback / +1 step: decodes 1 single delta packet (<1ms).
- * - Arbitrary scrub / edit change: burst-decodes from O(1) prevKeyIndex to target,
- *   dropping intermediate VideoFrames, avoiding unnecessary pipeline flushes,
- *   and coalescing rapid scrub events (latest-wins).
+ * - Playback mode: streams sequential packets with VideoToolbox 1-3 frame pipeline
+ *   tolerance (draws every frame >= minDrawIdx instead of dropping delayed frames).
+ * - Timestamp-indexed frame matching: immune to queue drift when moshed packets
+ *   drop or skip inside the H.264 decoder.
+ * - Scrub / step mode: <0.2ms LRU ImageBitmap cache hit for backward stepping,
+ *   burst-decodes from O(1) prevKeyIndex for arbitrary seeks, flushes only if stalled.
  */
 export class LiveMoshDecoder {
   private canvas: HTMLCanvasElement;
@@ -27,8 +28,12 @@ export class LiveMoshDecoder {
   private lastFedIdx = -1;
   private lastDrawnIdx = -1;
   private drawTargetIdx = -1;
+  private minDrawIdx = 0;
+  private isPlaybackMode = false;
+  private playbackFrameCounter = 0;
 
   private fedQueue: number[] = [];
+  private tsToIdx = new Map<number, number>();
   private targetResolve: (() => void) | null = null;
 
   // Memory-bounded LRU frame cache keyed by frame index for current streamVersion
@@ -56,6 +61,11 @@ export class LiveMoshDecoder {
       desynchronized: true,
     });
     this.onDecodeError = onDecodeError;
+  }
+
+  public isCatchingUp(): boolean {
+    if (!this.decoder || this.decoder.state !== "configured") return false;
+    return this.decoder.decodeQueueSize > 8;
   }
 
   private clearFrameCache() {
@@ -127,20 +137,34 @@ export class LiveMoshDecoder {
       }
       this.decoder = null;
       this.fedQueue.length = 0;
+      this.tsToIdx.clear();
       this.lastFedIdx = -1;
     }
 
     if (!this.decoder || this.decoder.state === "closed") {
       this.decoder = new VideoDecoder({
         output: (frame) => {
-          const idx = this.fedQueue.shift() ?? this.drawTargetIdx;
-          if (!this.disposed && this.ctx && idx === this.drawTargetIdx) {
+          let idx: number | undefined;
+          if (this.tsToIdx.has(frame.timestamp)) {
+            idx = this.tsToIdx.get(frame.timestamp);
+            this.tsToIdx.delete(frame.timestamp);
+          }
+          const queued = this.fedQueue.shift();
+          const resolvedIdx = idx ?? queued ?? this.drawTargetIdx;
+
+          const shouldDraw = this.isPlaybackMode
+            ? resolvedIdx >= this.minDrawIdx
+            : resolvedIdx === this.drawTargetIdx;
+
+          if (!this.disposed && this.ctx && shouldDraw) {
             if (
-              this.canvas.width !== frame.displayWidth ||
-              this.canvas.height !== frame.displayHeight
+              frame.displayWidth > 0 &&
+              frame.displayHeight > 0 &&
+              (this.canvas.width !== frame.displayWidth ||
+                this.canvas.height !== frame.displayHeight)
             ) {
-              this.canvas.width = frame.displayWidth || this.canvas.width;
-              this.canvas.height = frame.displayHeight || this.canvas.height;
+              this.canvas.width = frame.displayWidth;
+              this.canvas.height = frame.displayHeight;
             }
             this.ctx.drawImage(
               frame,
@@ -149,12 +173,20 @@ export class LiveMoshDecoder {
               this.canvas.width,
               this.canvas.height,
             );
-            this.lastDrawnIdx = idx;
-            this.storeCachedFrame(idx, frame);
+            this.lastDrawnIdx = resolvedIdx;
+            if (this.isPlaybackMode) {
+              this.minDrawIdx = Math.max(this.minDrawIdx, resolvedIdx + 1);
+              this.playbackFrameCounter++;
+              if (this.playbackFrameCounter % 4 === 0) {
+                this.storeCachedFrame(resolvedIdx, frame);
+              }
+            } else {
+              this.storeCachedFrame(resolvedIdx, frame);
+            }
           }
           frame.close();
 
-          if (idx >= this.drawTargetIdx && this.targetResolve) {
+          if (resolvedIdx >= this.drawTargetIdx && this.targetResolve) {
             const fn = this.targetResolve;
             this.targetResolve = null;
             fn();
@@ -162,6 +194,7 @@ export class LiveMoshDecoder {
         },
         error: (err) => {
           this.fedQueue.length = 0;
+          this.tsToIdx.clear();
           this.lastFedIdx = -1;
           this.useHardware = false;
           if (this.targetResolve) {
@@ -188,6 +221,26 @@ export class LiveMoshDecoder {
     }
   }
 
+  private feedIndex(stream: DecodableStream, index: number) {
+    if (
+      this.disposed ||
+      !this.decoder ||
+      this.decoder.state !== "configured"
+    ) {
+      return;
+    }
+    const chunk = stream.getChunk(index);
+    if (!chunk) return;
+    this.fedQueue.push(index);
+    this.tsToIdx.set(chunk.timestamp, index);
+    if (this.tsToIdx.size > 512) {
+      const oldest = this.tsToIdx.keys().next().value;
+      if (oldest !== undefined) this.tsToIdx.delete(oldest);
+    }
+    this.lastFedIdx = index;
+    this.decoder.decode(chunk);
+  }
+
   public requestFrame(
     stream: DecodableStream,
     config: VideoDecoderConfig,
@@ -197,17 +250,47 @@ export class LiveMoshDecoder {
     if (this.disposed || stream.length === 0) return;
     const clamped = Math.max(0, Math.min(stream.length - 1, targetIdx));
 
-    // Instant <0.2ms LRU cache hit (handles backward stepping & short loops!)
+    // In scrub/step mode, serve instantly (<0.2ms) from LRU ImageBitmap cache
     if (
+      !playbackMode &&
       this.streamVersion === stream.version &&
       this.decoderConfig === config
     ) {
       const cached = this.frameCache.get(clamped);
       if (cached) {
-        // Refresh LRU recency
         this.frameCache.delete(clamped);
         this.frameCache.set(clamped, cached);
+        this.isPlaybackMode = false;
         this.drawBitmap(cached, clamped);
+        return;
+      }
+    }
+
+    // Synchronous continuous playback fast path (never stalls on GPU 1-3 frame latency!)
+    if (
+      playbackMode &&
+      !this.isBusy &&
+      this.streamVersion === stream.version &&
+      this.decoderConfig === config &&
+      this.decoder !== null &&
+      this.decoder.state === "configured"
+    ) {
+      const keyIdx =
+        stream.prevKeyIndex[clamped] !== undefined
+          ? Math.max(0, stream.prevKeyIndex[clamped])
+          : 0;
+
+      if (clamped > this.lastFedIdx && this.lastFedIdx >= keyIdx) {
+        this.isPlaybackMode = true;
+        this.drawTargetIdx = clamped;
+        const startIdx = this.lastFedIdx + 1;
+        // Keep any already-in-flight frames eligible to draw
+        if (this.minDrawIdx > startIdx) {
+          this.minDrawIdx = startIdx;
+        }
+        for (let i = startIdx; i <= clamped; i++) {
+          this.feedIndex(stream, i);
+        }
         return;
       }
     }
@@ -244,6 +327,10 @@ export class LiveMoshDecoder {
         targetIdx === this.lastFedIdx &&
         targetIdx === this.lastDrawnIdx
       ) {
+        this.isPlaybackMode = playbackMode;
+        if (playbackMode) {
+          this.minDrawIdx = targetIdx + 1;
+        }
         return;
       }
 
@@ -272,15 +359,16 @@ export class LiveMoshDecoder {
         startIdx = keyIdx;
       }
 
+      this.isPlaybackMode = playbackMode;
       this.drawTargetIdx = targetIdx;
+      this.minDrawIdx = canContinue && playbackMode
+        ? Math.min(this.minDrawIdx, startIdx)
+        : targetIdx;
 
-      // Fast path during continuous playback: feed 1 packet without flushing
-      if (playbackMode && canContinue && targetIdx === startIdx) {
-        const chunk = stream.getChunk(targetIdx);
-        if (chunk && this.decoder && this.decoder.state === "configured") {
-          this.fedQueue.push(targetIdx);
-          this.lastFedIdx = targetIdx;
-          this.decoder.decode(chunk);
+      // Fast path during continuous playback: feed without blocking or flushing
+      if (playbackMode && canContinue) {
+        for (let i = startIdx; i <= targetIdx; i++) {
+          this.feedIndex(stream, i);
         }
         return;
       }
@@ -294,29 +382,26 @@ export class LiveMoshDecoder {
       });
 
       for (let i = startIdx; i <= targetIdx; i++) {
-        if (
-          this.disposed ||
-          !this.decoder ||
-          this.decoder.state !== "configured"
-        ) {
-          break;
-        }
-        const chunk = stream.getChunk(i);
-        if (!chunk) continue;
-        this.fedQueue.push(i);
-        this.lastFedIdx = i;
-        this.decoder.decode(chunk);
+        this.feedIndex(stream, i);
       }
 
-      // Avoid draining hardware pipeline with flush() unless frame doesn't arrive within 14ms
+      // In playback mode after a reset/seek, don't stall the rAF loop; frames will draw as soon as >= minDrawIdx
+      if (playbackMode) {
+        await Promise.race([
+          waitForTarget,
+          new Promise<void>((r) => setTimeout(r, 8)),
+        ]);
+        return;
+      }
+
+      // Scrub / step mode: wait briefly, then flush if hardware decoder buffered the last frame
       await Promise.race([
         waitForTarget,
-        new Promise<void>((r) => setTimeout(r, 14)),
+        new Promise<void>((r) => setTimeout(r, 16)),
       ]);
 
       if (
         !resolved &&
-        !playbackMode &&
         this.decoder &&
         this.decoder.state === "configured"
       ) {
@@ -348,6 +433,7 @@ export class LiveMoshDecoder {
     this.pendingRequest = null;
     this.targetResolve?.();
     this.targetResolve = null;
+    this.tsToIdx.clear();
     this.clearFrameCache();
     if (this.decoder) {
       try {

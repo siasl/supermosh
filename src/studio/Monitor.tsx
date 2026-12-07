@@ -63,7 +63,7 @@ export const Monitor = ({
   const [sourceIn, setSourceIn] = useState(0);
   const [sourceOut, setSourceOut] = useState(60);
 
-  // Build O(1) DecodableStream for Program (live H.264 mosh!)
+  // Build O(1) DecodableStream for Program (strict monotonic index timestamps for zero queue drift!)
   const programStream = useMemo<DecodableStream>(() => {
     const packets = plan.packets;
     return {
@@ -75,7 +75,7 @@ export const Monitor = ({
         if (!ref) return null;
         return new EncodedVideoChunk({
           type: ref.keptKeyframe ? "key" : "delta",
-          timestamp: Math.round(ref.outputTimestamp * 1_000_000),
+          timestamp: i * 1000,
           duration: Math.max(1, Math.round(ref.outputDuration * 1_000_000)),
           data: ref.pkt.data,
         });
@@ -98,7 +98,7 @@ export const Monitor = ({
         if (!pkt) return null;
         return new EncodedVideoChunk({
           type: pkt.type,
-          timestamp: Math.round(pkt.timestamp * 1_000_000),
+          timestamp: i * 1000,
           duration: Math.max(1, Math.round(pkt.duration * 1_000_000)),
           data: pkt.data,
         });
@@ -134,15 +134,16 @@ export const Monitor = ({
     };
   }, []);
 
-  // Decode current frame live whenever playhead, sourceFrame, or sequence plan changes
+  // Decode current frame when paused/scrubbing (playback drives decoder directly from rAF)
   useEffect(() => {
+    if (isPlaying) return;
     const dec = decoderRef.current;
     if (!dec) return;
 
     if (mode === "program") {
       if (!decoderConfig || programStream.length === 0) return;
       setDecodeWarning("");
-      dec.requestFrame(programStream, decoderConfig, playheadFrame, isPlaying);
+      dec.requestFrame(programStream, decoderConfig, playheadFrame, false);
     } else if (
       mode === "source" &&
       sourceStream &&
@@ -153,7 +154,7 @@ export const Monitor = ({
         sourceStream,
         sourceMedia.decoderConfig,
         sourceFrame,
-        isPlaying,
+        false,
       );
     }
   }, [
@@ -167,7 +168,7 @@ export const Monitor = ({
     isPlaying,
   ]);
 
-  // Timestamp-accurate requestAnimationFrame playback loop (zero <video> lag!)
+  // Timestamp-accurate requestAnimationFrame playback loop driving LiveMoshDecoder directly
   const playheadRef = useRef(playheadFrame);
   playheadRef.current = playheadFrame;
   const sourceFrameRef = useRef(sourceFrame);
@@ -175,27 +176,46 @@ export const Monitor = ({
 
   useEffect(() => {
     if (!isPlaying) return;
+    const dec = decoderRef.current;
 
     if (mode === "program") {
-      if (plan.totalFrames === 0) {
+      if (plan.totalFrames === 0 || !decoderConfig) {
         setIsPlaying(false);
         return;
       }
-      const startTime = performance.now();
-      const startFrame = playheadRef.current;
+      const startFrame = Math.max(
+        0,
+        Math.min(plan.totalFrames - 1, playheadRef.current),
+      );
       const startOffsetSec = plan.packets[startFrame]?.outputTimestamp ?? 0;
       const totalDur = Math.max(0.033, plan.totalDurationSec);
 
+      // Kick off initial frame decode immediately before first rAF
+      if (dec) {
+        dec.requestFrame(programStream, decoderConfig, startFrame, true);
+      }
+
       let rafId = 0;
+      let lastNow = performance.now();
+      let elapsedSec = startOffsetSec;
       let lastIdx = startFrame;
 
       const tick = (now: number) => {
-        let elapsedSec = startOffsetSec + (now - startTime) / 1000;
+        const dt = Math.min(0.1, Math.max(0, (now - lastNow) / 1000));
+        lastNow = now;
+
+        // Backpressure: hold playback clock while GPU catches up from a deep keyframe burst
+        if (!dec?.isCatchingUp()) {
+          elapsedSec += dt;
+        }
+
         if (elapsedSec >= totalDur) {
           if (loop) {
             elapsedSec = elapsedSec % totalDur;
           } else {
-            onPlayheadChange(plan.totalFrames - 1);
+            const endIdx = plan.totalFrames - 1;
+            dec?.requestFrame(programStream, decoderConfig, endIdx, true);
+            onPlayheadChange(endIdx);
             setIsPlaying(false);
             return;
           }
@@ -215,6 +235,7 @@ export const Monitor = ({
 
         if (lo !== lastIdx) {
           lastIdx = lo;
+          dec?.requestFrame(programStream, decoderConfig, lo, true);
           onPlayheadChange(lo);
         }
         rafId = requestAnimationFrame(tick);
@@ -224,24 +245,47 @@ export const Monitor = ({
       return () => cancelAnimationFrame(rafId);
     }
 
-    if (mode === "source" && sourceMedia && sourceMedia.pkts.length > 0) {
+    if (
+      mode === "source" &&
+      sourceMedia &&
+      sourceStream &&
+      sourceMedia.decoderConfig &&
+      sourceMedia.pkts.length > 0
+    ) {
       const pkts = sourceMedia.pkts;
-      const startTime = performance.now();
-      const startIdx = sourceFrameRef.current;
+      const srcConfig = sourceMedia.decoderConfig;
+      const startIdx = Math.max(
+        0,
+        Math.min(pkts.length - 1, sourceFrameRef.current),
+      );
       const baseTs = pkts[0]?.timestamp ?? 0;
       const startOffsetSec = (pkts[startIdx]?.timestamp ?? baseTs) - baseTs;
       const totalDur = Math.max(0.033, sourceMedia.durationSec);
 
+      if (dec) {
+        dec.requestFrame(sourceStream, srcConfig, startIdx, true);
+      }
+
       let rafId = 0;
+      let lastNow = performance.now();
+      let elapsedSec = startOffsetSec;
       let lastIdx = startIdx;
 
       const tick = (now: number) => {
-        let elapsedSec = startOffsetSec + (now - startTime) / 1000;
+        const dt = Math.min(0.1, Math.max(0, (now - lastNow) / 1000));
+        lastNow = now;
+
+        if (!dec?.isCatchingUp()) {
+          elapsedSec += dt;
+        }
+
         if (elapsedSec >= totalDur) {
           if (loop) {
             elapsedSec = elapsedSec % totalDur;
           } else {
-            setSourceFrame(pkts.length - 1);
+            const endIdx = pkts.length - 1;
+            dec?.requestFrame(sourceStream, srcConfig, endIdx, true);
+            setSourceFrame(endIdx);
             setIsPlaying(false);
             return;
           }
@@ -261,6 +305,7 @@ export const Monitor = ({
 
         if (lo !== lastIdx) {
           lastIdx = lo;
+          dec?.requestFrame(sourceStream, srcConfig, lo, true);
           setSourceFrame(lo);
         }
         rafId = requestAnimationFrame(tick);
@@ -269,7 +314,17 @@ export const Monitor = ({
       rafId = requestAnimationFrame(tick);
       return () => cancelAnimationFrame(rafId);
     }
-  }, [isPlaying, mode, plan, loop, sourceMedia, onPlayheadChange]);
+  }, [
+    isPlaying,
+    mode,
+    plan,
+    programStream,
+    decoderConfig,
+    loop,
+    sourceMedia,
+    sourceStream,
+    onPlayheadChange,
+  ]);
 
   // Listen for Spacebar play/pause
   useEffect(() => {
@@ -280,12 +335,14 @@ export const Monitor = ({
       setIsPlaying((prev) => {
         if (!prev) {
           if (mode === "program" && playheadRef.current >= plan.totalFrames - 1) {
+            playheadRef.current = 0;
             onPlayheadChange(0);
           } else if (
             mode === "source" &&
             sourceMedia &&
             sourceFrameRef.current >= sourceMedia.pkts.length - 1
           ) {
+            sourceFrameRef.current = 0;
             setSourceFrame(0);
           }
         }
@@ -303,12 +360,14 @@ export const Monitor = ({
       return;
     if (!isPlaying) {
       if (mode === "program" && playheadFrame >= plan.totalFrames - 1) {
+        playheadRef.current = 0;
         onPlayheadChange(0);
       } else if (
         mode === "source" &&
         sourceMedia &&
         sourceFrame >= sourceMedia.pkts.length - 1
       ) {
+        sourceFrameRef.current = 0;
         setSourceFrame(0);
       }
     }
@@ -451,23 +510,25 @@ export const Monitor = ({
           </div>
         )}
 
-        <canvas
-          ref={canvasRef}
-          width={projectWidth}
-          height={projectHeight}
-          className="nle-video"
-          data-orientation={
-            projectHeight > projectWidth
-              ? "portrait"
-              : projectHeight === projectWidth
-                ? "square"
-                : "landscape"
-          }
-          style={{
-            aspectRatio: `${projectWidth} / ${projectHeight}`,
-            display: showCanvas ? "block" : "none",
-          }}
-        />
+        <div className="nle-stage">
+          <canvas
+            ref={canvasRef}
+            width={projectWidth}
+            height={projectHeight}
+            className="nle-video"
+            data-orientation={
+              projectHeight > projectWidth
+                ? "portrait"
+                : projectHeight === projectWidth
+                  ? "square"
+                  : "landscape"
+            }
+            style={{
+              aspectRatio: `${projectWidth} / ${projectHeight}`,
+              display: showCanvas ? "block" : "none",
+            }}
+          />
+        </div>
 
         {!showCanvas && mode === "program" && (
           <div className="nle-empty-state">
