@@ -1230,12 +1230,19 @@
   right: 0;
 }
 
-/* Mosh / Cut Seam Button on Clip Boundary */
-.nle-seam-toggle {
+/* Mosh / Cut + Bloom Cut Seam Controls on Clip Boundary */
+.nle-seam-controls {
   position: absolute;
   left: -20px;
   top: -11px;
   z-index: 10;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.nle-seam-toggle,
+.nle-seam-bloom {
   font-family: var(--nle-font-mono);
   font-size: 9px;
   font-weight: 700;
@@ -1243,6 +1250,7 @@
   padding: 2px 5px;
   border-radius: 3px;
   border: 1px solid var(--nle-bg);
+  line-height: 1.2;
 }
 
 .nle-seam-toggle.is-mosh {
@@ -1254,6 +1262,17 @@
   background: #2f3540;
   color: var(--nle-text);
   border-color: var(--nle-border);
+}
+
+.nle-seam-bloom {
+  background: #2b2418;
+  color: var(--nle-warn);
+  border-color: rgba(251, 191, 36, 0.55);
+}
+
+.nle-seam-bloom:hover {
+  background: var(--nle-warn);
+  color: #111214;
 }
 
 /* PKT Packet Map Ribbon */
@@ -1582,11 +1601,15 @@
     width: 18px;
   }
 
-  .nle-seam-toggle {
+  .nle-seam-controls {
+    top: -14px;
+  }
+
+  .nle-seam-toggle,
+  .nle-seam-bloom {
     min-height: 28px;
     padding: 4px 8px;
     font-size: 10px;
-    top: -14px;
   }
 
   .nle-topbar-center {

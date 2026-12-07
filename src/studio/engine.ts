@@ -78,6 +78,32 @@ export const findNearestDeltaFrame = (
   return Math.min(startFrame, pkts.length - 1);
 };
 
+/**
+ * Picks the highest-motion P-frame (largest delta packet payload) inside [from, to)
+ * so a Bloom Cut transition pulls strong motion vectors into the outgoing clip.
+ */
+export const findHighMotionDeltaFrame = (
+  pkts: MoshPacket[],
+  from: number,
+  to: number,
+): number => {
+  if (pkts.length === 0) return 0;
+  const start = Math.max(0, Math.min(from, pkts.length - 1));
+  const end = Math.max(start + 1, Math.min(to, pkts.length));
+  const searchEnd = Math.min(end, start + 90);
+
+  let bestIdx = -1;
+  let bestBytes = -1;
+  for (let i = start; i < searchEnd; i++) {
+    if (pkts[i].type === "delta" && pkts[i].data.byteLength > bestBytes) {
+      bestBytes = pkts[i].data.byteLength;
+      bestIdx = i;
+    }
+  }
+  if (bestIdx !== -1) return bestIdx;
+  return findNearestDeltaFrame(pkts, start);
+};
+
 export const clampClipToMedia = (
   clip: TimelineClip,
   media: MediaItem,

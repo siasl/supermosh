@@ -29,6 +29,7 @@ type TimelineProps = {
   onDropMedia: (mediaId: string, insertAtIndex?: number) => void;
   onSplitAtPlayhead: () => void;
   onInsertBloomAtPlayhead: () => void;
+  onInsertBloomCut: (incomingClipId: string) => void;
   onDuplicateSelected: () => void;
   onDeleteSelected: () => void;
 };
@@ -55,6 +56,7 @@ type TimelineTracksProps = {
   onSetDraggingClipIndex: (idx: number | null) => void;
   onSelectAndScrub: (clipId: string, clientX: number) => void;
   onToggleSeam: (clipId: string, keepKeys: boolean) => void;
+  onInsertBloomCut: (incomingClipId: string) => void;
   onStartTrim: (
     e: React.PointerEvent<HTMLButtonElement>,
     item: ClipLayout,
@@ -80,6 +82,7 @@ const TimelineTracks = memo(function TimelineTracks({
   onSetDraggingClipIndex,
   onSelectAndScrub,
   onToggleSeam,
+  onInsertBloomCut,
   onStartTrim,
   onMoveTrim,
   onEndTrim,
@@ -183,28 +186,45 @@ const TimelineTracks = memo(function TimelineTracks({
                 data-dragging={draggingClipIndex === idx ? "true" : undefined}
               >
                 {idx > 0 && (
-                  <button
-                    type="button"
-                    className={`nle-seam-toggle ${
-                      item.clip.keepKeys ? "is-cut" : "is-mosh"
-                    }`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onToggleSeam(item.clip.id, !item.clip.keepKeys);
-                    }}
-                    title={
-                      item.clip.keepKeys
-                        ? "Clean cut (I-frames kept). Click to strip I-frames and datamosh."
-                        : "Mosh seam (I-frames stripped). Click to restore clean cut."
-                    }
-                    aria-label={
-                      item.clip.keepKeys
-                        ? `Toggle seam before ${item.media.name} to mosh`
-                        : `Toggle seam before ${item.media.name} to clean cut`
-                    }
-                  >
-                    {item.clip.keepKeys ? "CUT" : "MOSH"}
-                  </button>
+                  <div className="nle-seam-controls">
+                    <button
+                      type="button"
+                      className={`nle-seam-toggle ${
+                        item.clip.keepKeys ? "is-cut" : "is-mosh"
+                      }`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleSeam(item.clip.id, !item.clip.keepKeys);
+                      }}
+                      title={
+                        item.clip.keepKeys
+                          ? "Clean cut (I-frames kept). Click to strip I-frames and datamosh."
+                          : "Mosh seam (I-frames stripped). Click to restore clean cut."
+                      }
+                      aria-label={
+                        item.clip.keepKeys
+                          ? `Toggle seam before ${item.media.name} to mosh`
+                          : `Toggle seam before ${item.media.name} to clean cut`
+                      }
+                    >
+                      {item.clip.keepKeys ? "CUT" : "MOSH"}
+                    </button>
+                    {item.clip.effect !== "glide" &&
+                      plan.clips[idx - 1]?.clip.effect !== "glide" && (
+                        <button
+                          type="button"
+                          className="nle-seam-bloom"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onInsertBloomCut(item.clip.id);
+                          }}
+                          title="Insert a 30-frame Bloom transition using the strongest motion P-frame from this clip"
+                          aria-label={`Insert Bloom transition before ${item.media.name}`}
+                        >
+                          +BLOOM
+                        </button>
+                      )}
+                  </div>
                 )}
 
                 {thumbs.length > 0 && (
@@ -332,6 +352,7 @@ export const Timeline = ({
   onDropMedia,
   onSplitAtPlayhead,
   onInsertBloomAtPlayhead,
+  onInsertBloomCut,
   onDuplicateSelected,
   onDeleteSelected,
 }: TimelineProps) => {
@@ -639,6 +660,7 @@ export const Timeline = ({
               onSetDraggingClipIndex={setDraggingClipIndex}
               onSelectAndScrub={handleSelectAndScrub}
               onToggleSeam={handleToggleSeam}
+              onInsertBloomCut={onInsertBloomCut}
               onStartTrim={startTrim}
               onMoveTrim={moveTrim}
               onEndTrim={endTrim}

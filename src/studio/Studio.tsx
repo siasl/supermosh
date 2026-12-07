@@ -6,6 +6,7 @@ import { Link } from "react-router-dom";
 import {
   buildSequencePlan,
   clampClipToMedia,
+  findHighMotionDeltaFrame,
   findNearestDeltaFrame,
 } from "./engine";
 import { ExportModal } from "./ExportModal";
@@ -667,6 +668,47 @@ export const Studio = () => {
     setSelectedClipId(bloomClip.id);
   }, [activePacket, activeClipLayout, commitClips]);
 
+  const insertBloomCut = useCallback(
+    (incomingClipId: string) => {
+      const incomingLayout = plan.clips.find(
+        (cl) => cl.clip.id === incomingClipId,
+      );
+      if (!incomingLayout) return;
+
+      const media = incomingLayout.media;
+      const bestDelta = findHighMotionDeltaFrame(
+        media.pkts,
+        incomingLayout.clip.from,
+        incomingLayout.clip.to,
+      );
+
+      const bloomBridge: TimelineClip = {
+        id: makeId(),
+        mediaId: media.id,
+        effect: "glide",
+        from: bestDelta,
+        to: Math.min(media.pkts.length, bestDelta + 1),
+        rate: 1,
+        duration: 30,
+        repeat: 1,
+        keepKeys: false,
+      };
+
+      commitClips((prev) => {
+        const idx = prev.findIndex((c) => c.id === incomingClipId);
+        if (idx <= 0) return prev;
+        const next = [...prev];
+        next.splice(idx, 0, bloomBridge);
+        return next;
+      });
+      setSelectedClipId(bloomBridge.id);
+      setDrawerTab("inspector");
+      setMonitorMode("program");
+      setPlayheadFrame(Math.max(0, incomingLayout.startFrame - 5));
+    },
+    [plan.clips, commitClips],
+  );
+
   // Active decoder config: prefer first clip's config, fallback to project config
   const activeDecoderConfig =
     plan.clips[0]?.media.decoderConfig ?? decoderConfig;
@@ -1088,6 +1130,7 @@ export const Studio = () => {
           onDropMedia={handleDropMediaOnTimeline}
           onSplitAtPlayhead={splitAtPlayhead}
           onInsertBloomAtPlayhead={insertBloomAtPlayhead}
+          onInsertBloomCut={insertBloomCut}
           onDuplicateSelected={handleDuplicateSelected}
           onDeleteSelected={handleDeleteSelected}
         />
