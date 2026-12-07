@@ -2,6 +2,7 @@ import {
   ALL_FORMATS,
   BlobSource,
   BufferTarget,
+  canEncodeVideo,
   EncodedPacket,
   EncodedPacketSink,
   EncodedVideoPacketSource,
@@ -779,11 +780,86 @@ const handleRemux = async (req: RemuxRequest) => {
   );
 };
 
+const pickBakeEncodeOptions = async (
+  codec: VideoCodec,
+  width: number,
+  height: number,
+): Promise<{
+  hardwareAcceleration: HardwareAcceleration;
+  latencyMode?: LatencyMode;
+}> => {
+  try {
+    if (
+      await canEncodeVideo(codec, {
+        width,
+        height,
+        quality: QUALITY_HIGH,
+        hardwareAcceleration: "prefer-hardware",
+        latencyMode: "realtime",
+      })
+    ) {
+      return {
+        hardwareAcceleration: "prefer-hardware",
+        latencyMode: "realtime",
+      };
+    }
+  } catch {
+    // Fall through to portable options
+  }
+
+  try {
+    if (
+      await canEncodeVideo(codec, {
+        width,
+        height,
+        quality: QUALITY_HIGH,
+        hardwareAcceleration: "no-preference",
+        latencyMode: "realtime",
+      })
+    ) {
+      return {
+        hardwareAcceleration: "no-preference",
+        latencyMode: "realtime",
+      };
+    }
+  } catch {
+    // Fall through to default latencyMode
+  }
+
+  return { hardwareAcceleration: "no-preference" };
+};
+
+const pickBakeDecoderConfig = async (
+  baseConfig: VideoDecoderConfig,
+): Promise<VideoDecoderConfig> => {
+  const swCandidate: VideoDecoderConfig = {
+    ...baseConfig,
+    hardwareAcceleration: "prefer-software",
+  };
+  try {
+    const support = await VideoDecoder.isConfigSupported(swCandidate);
+    if (support.supported) {
+      return support.config ?? swCandidate;
+    }
+  } catch {
+    // Safari / Firefox without SW H.264 decoder
+  }
+  return {
+    ...baseConfig,
+    hardwareAcceleration: "no-preference",
+  };
+};
+
 const handleBake = async (req: BakeRequest) => {
   const t0 = performance.now();
   const { jobId, packed, decoderConfig, width, height, codec } = req;
   const packets = unpackSlabToPackets(packed);
   if (packets.length === 0) throw new Error("No packets to bake.");
+
+  const [encodeOpts, resolvedBakeDecoderConfig] = await Promise.all([
+    pickBakeEncodeOptions(codec, width, height),
+    pickBakeDecoderConfig(decoderConfig),
+  ]);
 
   const output = new Output({
     format: new Mp4OutputFormat(),
@@ -793,8 +869,7 @@ const handleBake = async (req: BakeRequest) => {
   const sampleSource = new VideoSampleSource({
     codec,
     quality: QUALITY_HIGH,
-    hardwareAcceleration: "prefer-hardware",
-    latencyMode: "realtime",
+    ...encodeOpts,
     keyFrameInterval: 2,
     transform: { width, height, fit: "cover" },
   });
@@ -844,12 +919,9 @@ const handleBake = async (req: BakeRequest) => {
 
   decoder.addEventListener("dequeue", notifyDequeue);
 
-  // Use tolerant software H.264 decoder for moshed bitstreams during Bake so VideoToolbox
-  // does not abort export on stripped I-frames or cross-clip frame_num gaps (encode stays GPU HW!)
-  decoder.configure({
-    ...decoderConfig,
-    hardwareAcceleration: "prefer-software",
-  });
+  // Prefer tolerant software H.264 decoder on Chromium across OSes, degrading to "no-preference"
+  // on Safari/Firefox builds without a software H.264 decoder.
+  decoder.configure(resolvedBakeDecoderConfig);
 
   const total = packets.length;
   let bakedCount = 0;

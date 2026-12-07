@@ -863,6 +863,13 @@ export const Studio = () => {
         return;
       }
 
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "y") {
+        if (isInput) return;
+        e.preventDefault();
+        redo();
+        return;
+      }
+
       if (isInput || exportOpen || shortcutsOpen) return;
 
       switch (e.key) {

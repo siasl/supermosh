@@ -83,7 +83,7 @@ const toHexPreview = (
 
 const sanitizeDecoderConfig = (
   config: VideoDecoderConfig,
-  useHardware: boolean,
+  accelMode: HardwareAcceleration,
 ): VideoDecoderConfig => {
   const clean: VideoDecoderConfig = {
     codec: config.codec,
@@ -96,9 +96,8 @@ const sanitizeDecoderConfig = (
       ? { displayAspectHeight: config.displayAspectHeight }
       : {}),
     ...(config.description ? { description: config.description } : {}),
-    // Use true "prefer-software" fallback (Chrome "no-preference" still picks strict macOS VideoToolbox!)
-    hardwareAcceleration: useHardware ? "prefer-hardware" : "prefer-software",
-    ...(useHardware ? { optimizeForLatency: true } : {}),
+    hardwareAcceleration: accelMode,
+    ...(accelMode === "prefer-hardware" ? { optimizeForLatency: true } : {}),
   };
   return clean;
 };
@@ -116,7 +115,7 @@ export class LiveMoshDecoder {
   private ctx: CanvasRenderingContext2D | null;
   private decoder: VideoDecoder | null = null;
   private decoderConfig: VideoDecoderConfig | null = null;
-  private useHardware = true;
+  private accelMode: HardwareAcceleration = "prefer-hardware";
   private keyRequired = true;
 
   private streamVersion = -1;
@@ -334,35 +333,46 @@ export class LiveMoshDecoder {
           }
         },
         error: (err) => {
-          const wasHardware = this.useHardware;
-          const diag = this.buildDiagnosticPayload(
-            err,
-            wasHardware ? "prefer-hardware" : "prefer-software",
-          );
+          const prevMode = this.accelMode;
+          const diag = this.buildDiagnosticPayload(err, prevMode);
 
           this.fedQueue.length = 0;
           this.tsToIdx.clear();
           this.lastFedIdx = -1;
           this.keyRequired = true;
-          this.useHardware = false;
+
+          const nextMode: HardwareAcceleration | null =
+            prevMode === "prefer-hardware"
+              ? "prefer-software"
+              : prevMode === "prefer-software"
+                ? "no-preference"
+                : null;
+          if (nextMode) {
+            this.accelMode = nextMode;
+          }
+
           if (this.targetResolve) {
             const fn = this.targetResolve;
             this.targetResolve = null;
             fn();
           }
 
-          // Automatically switch to tolerant software decoder ("prefer-software") and retry once
+          // Automatically degrade prefer-hardware -> prefer-software -> no-preference and retry once per tier
           if (
-            wasHardware &&
+            nextMode &&
             !this.disposed &&
             this.lastRequest &&
-            this.retriedSoftwareForVersion !== this.lastRequest.stream.version
+            this.retriedSoftwareForVersion !==
+              this.lastRequest.stream.version * 10 +
+                (nextMode === "prefer-software" ? 1 : 2)
           ) {
             console.warn(
-              "[Supermosh LiveMoshDecoder] Hardware decoder hit a seam error; switching to tolerant software H.264 decoder (prefer-software).",
+              `[Supermosh LiveMoshDecoder] Decoder (${prevMode}) hit a seam error; switching to ${nextMode}.`,
               diag,
             );
-            this.retriedSoftwareForVersion = this.lastRequest.stream.version;
+            this.retriedSoftwareForVersion =
+              this.lastRequest.stream.version * 10 +
+              (nextMode === "prefer-software" ? 1 : 2);
             const retry = this.lastRequest;
             queueMicrotask(() => {
               if (!this.disposed) {
@@ -392,15 +402,31 @@ export class LiveMoshDecoder {
     if (this.decoder.state === "unconfigured" || forceReset) {
       this.decoderConfig = config;
       this.keyRequired = true;
-      try {
-        this.decoder.configure(sanitizeDecoderConfig(config, this.useHardware));
-      } catch (cfgErr) {
-        console.warn(
-          "[Supermosh LiveMoshDecoder] Hardware configure failed; falling back to prefer-software.",
-          cfgErr,
-        );
-        this.useHardware = false;
-        this.decoder.configure(sanitizeDecoderConfig(config, false));
+      const tiers: HardwareAcceleration[] =
+        this.accelMode === "prefer-hardware"
+          ? ["prefer-hardware", "prefer-software", "no-preference"]
+          : this.accelMode === "prefer-software"
+            ? ["prefer-software", "no-preference"]
+            : ["no-preference"];
+
+      let configured = false;
+      let lastCfgErr: unknown = null;
+      for (const mode of tiers) {
+        try {
+          this.decoder.configure(sanitizeDecoderConfig(config, mode));
+          this.accelMode = mode;
+          configured = true;
+          break;
+        } catch (cfgErr) {
+          lastCfgErr = cfgErr;
+          console.warn(
+            `[Supermosh LiveMoshDecoder] Configure with ${mode} failed; trying next fallback.`,
+            cfgErr,
+          );
+        }
+      }
+      if (!configured && lastCfgErr) {
+        throw lastCfgErr;
       }
     }
   }
@@ -442,10 +468,7 @@ export class LiveMoshDecoder {
       }
       return true;
     } catch (err) {
-      const diag = this.buildDiagnosticPayload(
-        err,
-        this.useHardware ? "prefer-hardware" : "prefer-software",
-      );
+      const diag = this.buildDiagnosticPayload(err, this.accelMode);
       console.warn(
         "[Supermosh LiveMoshDecoder] Synchronous decode() exception; resetting decoder from keyframe.",
         diag,
