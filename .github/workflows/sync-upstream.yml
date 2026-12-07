@@ -1,0 +1,180 @@
+name: Sync Upstream Supermosh
+
+on:
+  schedule:
+    # Daily at 14:00 UTC
+    - cron: "0 14 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: nle-redesign
+          fetch-depth: 0
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream main
+        id: fetch
+        run: |
+          git remote add upstream https://github.com/supermosh/supermosh.github.io.git
+          git fetch upstream main
+          git fetch origin main
+
+          # Keep origin/main as a clean 1:1 mirror of upstream/main
+          MAIN_BEHIND=$(git rev-list --count origin/main..upstream/main)
+          if [ "$MAIN_BEHIND" -gt 0 ]; then
+            git push origin refs/remotes/upstream/main:refs/heads/main
+          fi
+
+          NEW_COUNT=$(git rev-list --count HEAD..upstream/main)
+          UPSTREAM_SHA=$(git rev-parse --short upstream/main)
+          echo "new_count=$NEW_COUNT" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          echo "New upstream commits not in nle-redesign: $NEW_COUNT (upstream@$UPSTREAM_SHA)"
+
+      - name: Setup Node.js
+        if: steps.fetch.outputs.new_count != '0'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Merge upstream and build
+        if: steps.fetch.outputs.new_count != '0'
+        id: merge
+        run: |
+          git checkout -B sync/upstream-main nle-redesign
+
+          COMMIT_LOG=$(git log --pretty=format:"- %h %ad %s" --date=short HEAD..upstream/main)
+          V3_CHANGED=$(git diff --name-only HEAD..upstream/main -- src/v3/V3.tsx)
+
+          {
+            echo "commit_log<<EOF"
+            echo "$COMMIT_LOG"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ -n "$V3_CHANGED" ]; then
+            echo "v3_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "v3_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          set +e
+          git merge --no-commit --no-ff upstream/main
+          MERGE_EXIT=$?
+          set -e
+
+          if [ "$MERGE_EXIT" -ne 0 ]; then
+            # Auto-resolve generated docs/ and lockfile conflicts, check if any source conflicts remain
+            CONFLICTS=$(git diff --name-only --diff-filter=U)
+            NON_GEN_CONFLICTS=""
+            for f in $CONFLICTS; do
+              case "$f" in
+                docs/*|package-lock.json)
+                  git checkout --ours -- "$f" || git rm -f -- "$f"
+                  git add "$f" || true
+                  ;;
+                *)
+                  NON_GEN_CONFLICTS="$NON_GEN_CONFLICTS $f"
+                  ;;
+              esac
+            done
+
+            if [ -n "$NON_GEN_CONFLICTS" ]; then
+              git merge --abort
+              echo "status=conflict" >> "$GITHUB_OUTPUT"
+              echo "conflicts=$NON_GEN_CONFLICTS" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          npm install --legacy-peer-deps
+          npm run build
+
+          git add -A
+          git commit -m "Sync upstream/main (${{ steps.fetch.outputs.upstream_sha }})"
+          git push --force-with-lease origin sync/upstream-main
+          echo "status=ready" >> "$GITHUB_OUTPUT"
+
+      - name: Open or update sync PR
+        if: steps.fetch.outputs.new_count != '0' && steps.merge.outputs.status == 'ready'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMIT_LOG: ${{ steps.merge.outputs.commit_log }}
+        run: |
+          V3_NOTE=""
+          if [ "${{ steps.merge.outputs.v3_changed }}" = "true" ]; then
+            V3_NOTE="Note: upstream modified \`src/v3/V3.tsx\` (mounted at \`/v3-classic\`). Review the diff to decide whether to port any new features into \`src/studio/\`."
+          fi
+
+          BODY=$(cat <<EOF
+          Automated sync with \`supermosh/supermosh.github.io@main\` (\`${{ steps.fetch.outputs.upstream_sha }}\`).
+
+          ### Upstream commits (${{ steps.fetch.outputs.new_count }})
+          $COMMIT_LOG
+
+          $V3_NOTE
+
+          Build verification (\`tsc -b && vite build\`) passed and \`docs/\` was regenerated cleanly.
+          EOF
+          )
+
+          EXISTING_PR=$(gh pr list --base nle-redesign --head sync/upstream-main --state open --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING_PR" ]; then
+            gh pr edit "$EXISTING_PR" \
+              --title "Sync upstream supermosh (${{ steps.fetch.outputs.upstream_sha }})" \
+              --body "$BODY"
+          else
+            gh pr create \
+              --base nle-redesign \
+              --head sync/upstream-main \
+              --title "Sync upstream supermosh (${{ steps.fetch.outputs.upstream_sha }})" \
+              --body "$BODY"
+          fi
+
+      - name: Open conflict notice issue
+        if: steps.fetch.outputs.new_count != '0' && steps.merge.outputs.status == 'conflict'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMIT_LOG: ${{ steps.merge.outputs.commit_log }}
+        run: |
+          TITLE="Upstream supermosh update needs manual merge (${{ steps.fetch.outputs.upstream_sha }})"
+          BODY=$(cat <<EOF
+          New commits landed on \`supermosh/supermosh.github.io@main\` (\`${{ steps.fetch.outputs.upstream_sha }}\`), and \`origin/main\` was fast-forwarded.
+
+          Automatic merge into \`nle-redesign\` hit conflicts in:
+          \`${{ steps.merge.outputs.conflicts }}\`
+
+          ### Upstream commits (${{ steps.fetch.outputs.new_count }})
+          $COMMIT_LOG
+
+          ### Resolve locally
+          \`\`\`bash
+          git fetch upstream && git merge upstream/main
+          \`\`\`
+          EOF
+          )
+
+          EXISTING=$(gh issue list --state open --search "Upstream supermosh update needs manual merge in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            gh issue edit "$EXISTING" --title "$TITLE" --body "$BODY"
+          else
+            gh issue create --title "$TITLE" --body "$BODY"
+          fi
