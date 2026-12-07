@@ -53,6 +53,7 @@ export type TimelineClip = {
   duration: number;
   repeat: number;
   keepKeys: boolean;
+  syncTime?: boolean;
 };
 
 export type CompiledPacketRef = {

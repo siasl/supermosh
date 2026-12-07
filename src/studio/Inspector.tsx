@@ -339,6 +339,41 @@ export const Inspector = memo(function Inspector({
                     })
                   }
                 />
+
+                <div className="nle-field-row" style={{ marginTop: 8 }}>
+                  <span className="nle-label">After bloom timing</span>
+                </div>
+                <div className="nle-seg-group nle-seg-full">
+                  <button
+                    type="button"
+                    className={`nle-seg-btn${
+                      selectedLayout.clip.syncTime ? " is-active is-mosh" : ""
+                    }`}
+                    aria-pressed={Boolean(selectedLayout.clip.syncTime)}
+                    onClick={() =>
+                      onUpdateClip(selectedLayout.clip.id, { syncTime: true })
+                    }
+                  >
+                    Real-Time (No Jump)
+                  </button>
+                  <button
+                    type="button"
+                    className={`nle-seg-btn${
+                      !selectedLayout.clip.syncTime ? " is-active" : ""
+                    }`}
+                    aria-pressed={!selectedLayout.clip.syncTime}
+                    onClick={() =>
+                      onUpdateClip(selectedLayout.clip.id, { syncTime: false })
+                    }
+                  >
+                    Pause / Insert
+                  </button>
+                </div>
+                <p className="nle-help-text">
+                  {selectedLayout.clip.syncTime
+                    ? `Skips ${selectedLayout.clip.duration}f in the next clip so playback stays on real-world time.`
+                    : "Resumes the next clip from the exact frame where the bloom began."}
+                </p>
               </div>
             ) : (
               <div className="nle-field-group">

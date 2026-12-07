@@ -30,6 +30,8 @@ type TimelineProps = {
   onSplitAtPlayhead: () => void;
   onInsertBloomAtPlayhead: () => void;
   onInsertBloomCut: (incomingClipId: string) => void;
+  bloomSyncTime: boolean;
+  onToggleBloomSyncTime: () => void;
   onDuplicateSelected: () => void;
   onDeleteSelected: () => void;
 };
@@ -353,6 +355,8 @@ export const Timeline = ({
   onSplitAtPlayhead,
   onInsertBloomAtPlayhead,
   onInsertBloomCut,
+  bloomSyncTime,
+  onToggleBloomSyncTime,
   onDuplicateSelected,
   onDeleteSelected,
 }: TimelineProps) => {
@@ -510,6 +514,19 @@ export const Timeline = ({
           >
             <BloomIcon size={14} />
             <span>Bloom Here</span>
+          </button>
+          <button
+            type="button"
+            className={`nle-btn nle-btn-xs${bloomSyncTime ? " nle-btn-accent-subtle" : ""}`}
+            aria-pressed={bloomSyncTime}
+            onClick={onToggleBloomSyncTime}
+            title={
+              bloomSyncTime
+                ? "Real-Time Bloom ON: skips bloomed frames in the next clip so playback does not jump back in time"
+                : "Real-Time Bloom OFF: inserts bloom frames without skipping time in the next clip"
+            }
+          >
+            <span>{bloomSyncTime ? "Sync: Real-Time" : "Sync: Insert"}</span>
           </button>
           <button
             type="button"

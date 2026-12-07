@@ -70,6 +70,7 @@ export const Studio = () => {
   );
   const [monitorMode, setMonitorMode] = useState<MonitorMode>("program");
   const [playheadFrame, setPlayheadFrame] = useState(0);
+  const [bloomSyncTime, setBloomSyncTime] = useState(true);
 
   const [drawerTab, setDrawerTab] = useState<"media" | "inspector">("media");
 
@@ -470,15 +471,60 @@ export const Studio = () => {
       recordHistory = true,
     ) => {
       commitClips(
-        (prev) =>
-          prev.map((c) => {
-            if (c.id !== clipId) return c;
-            const media = mediasRef.current.find(
-              (m) => m.id === (patch.mediaId ?? c.mediaId),
-            );
-            const merged = { ...c, ...patch };
-            return media ? clampClipToMedia(merged, media) : merged;
-          }),
+        (prev) => {
+          const idx = prev.findIndex((c) => c.id === clipId);
+          if (idx === -1) return prev;
+
+          const orig = prev[idx];
+          const media = mediasRef.current.find(
+            (m) => m.id === (patch.mediaId ?? orig.mediaId),
+          );
+          const mergedRaw = { ...orig, ...patch };
+          const updated = media ? clampClipToMedia(mergedRaw, media) : mergedRaw;
+
+          const next = [...prev];
+          next[idx] = updated;
+
+          // Keep the immediately following clip on real-world time when a Bloom's syncTime or duration changes
+          const follower = next[idx + 1];
+          if (
+            updated.effect === "glide" &&
+            follower &&
+            follower.effect !== "glide"
+          ) {
+            let slipDelta = 0;
+            const wasSynced = Boolean(orig.syncTime);
+            const nowSynced = Boolean(updated.syncTime);
+
+            if (!wasSynced && nowSynced) {
+              slipDelta = updated.duration;
+            } else if (wasSynced && !nowSynced) {
+              slipDelta = -orig.duration;
+            } else if (
+              wasSynced &&
+              nowSynced &&
+              patch.duration !== undefined
+            ) {
+              slipDelta = updated.duration - orig.duration;
+            }
+
+            if (slipDelta !== 0) {
+              const followerMedia = mediasRef.current.find(
+                (m) => m.id === follower.mediaId,
+              );
+              const slippedFrom = Math.max(
+                0,
+                Math.min(follower.to - 1, follower.from + slipDelta),
+              );
+              const patchedFollower = { ...follower, from: slippedFrom };
+              next[idx + 1] = followerMedia
+                ? clampClipToMedia(patchedFollower, followerMedia)
+                : patchedFollower;
+            }
+          }
+
+          return next;
+        },
         recordHistory,
       );
     },
@@ -630,6 +676,7 @@ export const Studio = () => {
         : activePacket.sourceFrame;
 
     const orig = activeClipLayout.clip;
+    const bloomDuration = 60;
     const bloomClip: TimelineClip = {
       id: makeId(),
       mediaId: media.id,
@@ -637,9 +684,10 @@ export const Studio = () => {
       from: targetFrame,
       to: Math.min(media.pkts.length, targetFrame + 1),
       rate: 1,
-      duration: 60,
+      duration: bloomDuration,
       repeat: 1,
       keepKeys: false,
+      syncTime: bloomSyncTime,
     };
 
     commitClips((prev) => {
@@ -653,20 +701,37 @@ export const Studio = () => {
         activePacket.sourceFrame < orig.to
       ) {
         const left: TimelineClip = { ...orig, to: activePacket.sourceFrame };
-        const right: TimelineClip = {
-          ...orig,
-          id: makeId(),
-          from: activePacket.sourceFrame,
-          keepKeys: false,
-        };
-        next.splice(idx, 1, left, bloomClip, right);
+        const rightFrom = bloomSyncTime
+          ? activePacket.sourceFrame + bloomDuration
+          : activePacket.sourceFrame;
+
+        if (rightFrom < orig.to) {
+          const right: TimelineClip = {
+            ...orig,
+            id: makeId(),
+            from: rightFrom,
+            keepKeys: false,
+          };
+          next.splice(idx, 1, left, bloomClip, right);
+        } else {
+          // Real-time bloom reaches the end of this clip; clamp bloom duration to remaining frames
+          const remaining = Math.max(5, orig.to - activePacket.sourceFrame);
+          next.splice(idx, 1, left, { ...bloomClip, duration: remaining });
+        }
       } else {
         next.splice(idx + 1, 0, bloomClip);
+        const follower = next[idx + 2];
+        if (bloomSyncTime && follower && follower.effect !== "glide") {
+          next[idx + 2] = {
+            ...follower,
+            from: Math.min(follower.to - 1, follower.from + bloomDuration),
+          };
+        }
       }
       return next;
     });
     setSelectedClipId(bloomClip.id);
-  }, [activePacket, activeClipLayout, commitClips]);
+  }, [activePacket, activeClipLayout, bloomSyncTime, commitClips]);
 
   const insertBloomCut = useCallback(
     (incomingClipId: string) => {
@@ -681,6 +746,7 @@ export const Studio = () => {
         incomingLayout.clip.from,
         incomingLayout.clip.to,
       );
+      const bridgeDuration = 30;
 
       const bloomBridge: TimelineClip = {
         id: makeId(),
@@ -689,15 +755,23 @@ export const Studio = () => {
         from: bestDelta,
         to: Math.min(media.pkts.length, bestDelta + 1),
         rate: 1,
-        duration: 30,
+        duration: bridgeDuration,
         repeat: 1,
         keepKeys: false,
+        syncTime: bloomSyncTime,
       };
 
       commitClips((prev) => {
         const idx = prev.findIndex((c) => c.id === incomingClipId);
         if (idx <= 0) return prev;
         const next = [...prev];
+        const incoming = next[idx];
+        if (bloomSyncTime && incoming.effect !== "glide") {
+          next[idx] = {
+            ...incoming,
+            from: Math.min(incoming.to - 1, incoming.from + bridgeDuration),
+          };
+        }
         next.splice(idx, 0, bloomBridge);
         return next;
       });
@@ -706,7 +780,7 @@ export const Studio = () => {
       setMonitorMode("program");
       setPlayheadFrame(Math.max(0, incomingLayout.startFrame - 5));
     },
-    [plan.clips, commitClips],
+    [plan.clips, bloomSyncTime, commitClips],
   );
 
   // Active decoder config: prefer first clip's config, fallback to project config
@@ -1131,6 +1205,8 @@ export const Studio = () => {
           onSplitAtPlayhead={splitAtPlayhead}
           onInsertBloomAtPlayhead={insertBloomAtPlayhead}
           onInsertBloomCut={insertBloomCut}
+          bloomSyncTime={bloomSyncTime}
+          onToggleBloomSyncTime={() => setBloomSyncTime((v) => !v)}
           onDuplicateSelected={handleDuplicateSelected}
           onDeleteSelected={handleDeleteSelected}
         />
