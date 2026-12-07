@@ -3,6 +3,12 @@
    Dials: ENERGY 2 / RHYTHM 2 / MOTION 1
    ========================================================= */
 
+/* Prevent trackpad horizontal overscroll from triggering browser Back/Forward navigation */
+html:has(.nle-shell),
+body:has(.nle-shell) {
+  overscroll-behavior-x: none;
+}
+
 .nle-shell {
   --nle-bg: #111214;
   --nle-panel: #181a1e;
@@ -47,6 +53,7 @@
   height: 100dvh;
   max-height: 100dvh;
   overflow: hidden;
+  overscroll-behavior: none;
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
@@ -948,6 +955,7 @@
   flex: 1;
   overflow-x: auto;
   overflow-y: hidden;
+  overscroll-behavior-x: none;
   background: var(--nle-bg);
 }
 
