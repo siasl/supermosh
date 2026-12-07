@@ -97,11 +97,17 @@ export type ResolutionPreset = {
   label: string;
   width: number;
   height: number;
+  group: "landscape" | "vertical";
 };
 
 export const RESOLUTION_PRESETS: ResolutionPreset[] = [
-  { label: "480p", width: 640, height: 480 },
-  { label: "720p", width: 1280, height: 720 },
-  { label: "1080p", width: 1920, height: 1080 },
-  { label: "4K", width: 3840, height: 2160 },
+  { label: "720p 16:9", width: 1280, height: 720, group: "landscape" },
+  { label: "1080p 16:9", width: 1920, height: 1080, group: "landscape" },
+  { label: "4K 16:9", width: 3840, height: 2160, group: "landscape" },
+  { label: "480p 4:3", width: 640, height: 480, group: "landscape" },
+  { label: "720p 9:16", width: 720, height: 1280, group: "vertical" },
+  { label: "1080p 9:16", width: 1080, height: 1920, group: "vertical" },
+  { label: "4K 9:16", width: 2160, height: 3840, group: "vertical" },
+  { label: "4:5 Portrait", width: 1080, height: 1350, group: "vertical" },
+  { label: "1:1 Square", width: 1080, height: 1080, group: "vertical" },
 ];

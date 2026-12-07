@@ -33,6 +33,7 @@ import {
   bakePlanInWorker,
   cancelWorkerJob,
   ingestMediaInWorker,
+  probeMediaInWorker,
   remuxPlanInWorker,
 } from "./workerPool";
 
@@ -88,6 +89,7 @@ export const Studio = () => {
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const userPickedResolutionRef = useRef(false);
   const mediasRef = useRef(medias);
   mediasRef.current = medias;
   const decoderConfigRef = useRef(decoderConfig);
@@ -295,11 +297,29 @@ export const Studio = () => {
     [],
   );
 
-  // Parallel multi-file ingest across Web Workers!
+  // Parallel multi-file ingest across Web Workers (auto-detects vertical orientation on first clip)
   const handleUploadFiles = useCallback(
-    (files: FileList | File[]) => {
+    async (files: FileList | File[]) => {
       const list = Array.from(files).filter(isVideoLikeFile);
       if (list.length === 0) return;
+
+      let targetW = projectWidth;
+      let targetH = projectHeight;
+
+      if (mediasRef.current.length === 0 && !userPickedResolutionRef.current) {
+        const probe = await probeMediaInWorker(list[0]);
+        if (probe?.isVertical && targetW > targetH) {
+          targetW = projectHeight;
+          targetH = projectWidth;
+          setProjectWidth(targetW);
+          setProjectHeight(targetH);
+        } else if (probe && !probe.isVertical && targetH > targetW) {
+          targetW = projectHeight;
+          targetH = projectWidth;
+          setProjectWidth(targetW);
+          setProjectHeight(targetH);
+        }
+      }
 
       const created: MediaItem[] = [];
       const existingNames = new Set(mediasRef.current.map((m) => m.name));
@@ -324,8 +344,8 @@ export const Studio = () => {
           decoderConfig: null,
           fps: 30,
           durationSec: 0,
-          width: projectWidth,
-          height: projectHeight,
+          width: targetW,
+          height: targetH,
           status: "converting",
           progress: 0,
           error: "",
@@ -337,9 +357,7 @@ export const Studio = () => {
 
       // Dispatch all files concurrently to the worker pool
       void Promise.all(
-        created.map((item) =>
-          convertMediaItem(item, projectWidth, projectHeight),
-        ),
+        created.map((item) => convertMediaItem(item, targetW, targetH)),
       );
     },
     [projectWidth, projectHeight, convertMediaItem],
@@ -861,6 +879,9 @@ export const Studio = () => {
             <Link to="/about" className="nle-nav-link">
               About
             </Link>
+            <Link to="/v3-classic" className="nle-nav-link">
+              Classic V3
+            </Link>
             <Link to="/v2" className="nle-nav-link">
               Legacy V2
             </Link>
@@ -880,17 +901,31 @@ export const Studio = () => {
                 (p) => p.label === e.target.value,
               );
               if (preset) {
+                userPickedResolutionRef.current = true;
                 setProjectWidth(preset.width);
                 setProjectHeight(preset.height);
                 clearExportArtifacts();
               }
             }}
           >
-            {RESOLUTION_PRESETS.map((p) => (
-              <option key={p.label} value={p.label}>
-                {p.label} ({p.width}x{p.height})
-              </option>
-            ))}
+            <optgroup label="Landscape">
+              {RESOLUTION_PRESETS.filter((p) => p.group === "landscape").map(
+                (p) => (
+                  <option key={p.label} value={p.label}>
+                    {p.label} ({p.width}x{p.height})
+                  </option>
+                ),
+              )}
+            </optgroup>
+            <optgroup label="Vertical / Social">
+              {RESOLUTION_PRESETS.filter((p) => p.group === "vertical").map(
+                (p) => (
+                  <option key={p.label} value={p.label}>
+                    {p.label} ({p.width}x{p.height})
+                  </option>
+                ),
+              )}
+            </optgroup>
             {currentPresetValue === "custom" && (
               <option value="custom">
                 Custom ({projectWidth}x{projectHeight})
@@ -900,14 +935,20 @@ export const Studio = () => {
 
           <button
             type="button"
-            className="nle-icon-btn"
+            className={`nle-icon-btn${projectHeight > projectWidth ? " is-toggled" : ""}`}
             onClick={() => {
+              userPickedResolutionRef.current = true;
               setProjectWidth(projectHeight);
               setProjectHeight(projectWidth);
               clearExportArtifacts();
             }}
+            aria-pressed={projectHeight > projectWidth}
             aria-label="Swap portrait and landscape orientation"
-            title="Flip orientation (portrait / landscape)"
+            title={
+              projectHeight > projectWidth
+                ? "Vertical active (click to switch to landscape)"
+                : "Landscape active (click to switch to vertical)"
+            }
           >
             <SwapIcon size={14} />
           </button>

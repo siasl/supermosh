@@ -400,6 +400,16 @@ export const Monitor = ({
         </div>
 
         <div className="nle-monitor-status">
+          <span
+            className="nle-count-tag nle-mono"
+            title="Active sequence frame dimensions"
+          >
+            {projectHeight > projectWidth
+              ? `Vertical ${projectWidth}x${projectHeight}`
+              : projectHeight === projectWidth
+                ? `Square ${projectWidth}x${projectHeight}`
+                : `${projectWidth}x${projectHeight}`}
+          </span>
           {mode === "program" && plan.totalFrames > 0 && (
             <span
               className="nle-status-pill nle-status-ok"
@@ -425,7 +435,16 @@ export const Monitor = ({
         </div>
       </div>
 
-      <div className="nle-viewport">
+      <div
+        className="nle-viewport"
+        data-orientation={
+          projectHeight > projectWidth
+            ? "portrait"
+            : projectHeight === projectWidth
+              ? "square"
+              : "landscape"
+        }
+      >
         {decodeWarning && (
           <div className="nle-viewport-error" role="status">
             <span>Decoder recovered: {decodeWarning}</span>
@@ -437,6 +456,13 @@ export const Monitor = ({
           width={projectWidth}
           height={projectHeight}
           className="nle-video"
+          data-orientation={
+            projectHeight > projectWidth
+              ? "portrait"
+              : projectHeight === projectWidth
+                ? "square"
+                : "landscape"
+          }
           style={{
             aspectRatio: `${projectWidth} / ${projectHeight}`,
             display: showCanvas ? "block" : "none",

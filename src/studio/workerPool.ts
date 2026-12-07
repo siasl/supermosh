@@ -47,7 +47,17 @@ type CachedIngest = {
   compatibleFile?: File;
 };
 
+export type WorkerProbeResult = {
+  codedWidth: number;
+  codedHeight: number;
+  displayWidth: number;
+  displayHeight: number;
+  rotation: number;
+  isVertical: boolean;
+};
+
 type WorkerEvent =
+  | { type: "probe_done"; jobId: string; probe: WorkerProbeResult | null }
   | { type: "progress"; jobId: string; progress: number }
   | {
       type: "ingest_done";
@@ -112,6 +122,38 @@ const releaseSlot = () => {
   runningCount = Math.max(0, runningCount - 1);
   const next = waitQueue.shift();
   if (next) next();
+};
+
+export const probeMediaInWorker = async (
+  file: File,
+): Promise<WorkerProbeResult | null> => {
+  const jobId = `probe-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const worker = createWorker();
+  return await new Promise<WorkerProbeResult | null>((resolve) => {
+    const timer = setTimeout(() => {
+      worker.terminate();
+      resolve(null);
+    }, 2500);
+
+    const finish = (res: WorkerProbeResult | null) => {
+      clearTimeout(timer);
+      worker.terminate();
+      resolve(res);
+    };
+
+    worker.onmessage = (evt: MessageEvent<WorkerEvent>) => {
+      const msg = evt.data;
+      if (msg.jobId !== jobId) return;
+      if (msg.type === "probe_done") {
+        finish(msg.probe);
+      } else if (msg.type === "error") {
+        finish(null);
+      }
+    };
+
+    worker.onerror = () => finish(null);
+    worker.postMessage({ type: "probe", jobId, file });
+  });
 };
 
 export const cancelWorkerJob = (jobId: string) => {

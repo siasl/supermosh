@@ -51,12 +51,23 @@ type BakeRequest = {
   codec: VideoCodec;
 };
 
+type ProbeRequest = {
+  type: "probe";
+  jobId: string;
+  file: File;
+};
+
 type CancelRequest = {
   type: "cancel";
   jobId: string;
 };
 
-type WorkerRequest = IngestRequest | RemuxRequest | BakeRequest | CancelRequest;
+type WorkerRequest =
+  | ProbeRequest
+  | IngestRequest
+  | RemuxRequest
+  | BakeRequest
+  | CancelRequest;
 
 const cancelledJobs = new Set<string>();
 const FILMSTRIP_COUNT = 10;
@@ -250,14 +261,59 @@ const drawCoverFrame = (
   }
 };
 
+const getThumbSize = (width: number, height: number) => {
+  const maxSide = 96;
+  if (height > width) {
+    return {
+      thumbW: Math.max(32, Math.round((maxSide * width) / height)),
+      thumbH: maxSide,
+    };
+  }
+  return {
+    thumbW: maxSide,
+    thumbH: Math.max(32, Math.round((maxSide * height) / width)),
+  };
+};
+
+const handleProbe = async (req: ProbeRequest) => {
+  const input = new Input({
+    formats: ALL_FORMATS,
+    source: new BlobSource(req.file),
+  });
+  const track = await input.getPrimaryVideoTrack();
+  if (!track) {
+    workerScope.postMessage({ type: "probe_done", jobId: req.jobId, probe: null });
+    return;
+  }
+  const [codedW, codedH, rotation] = await Promise.all([
+    track.getCodedWidth(),
+    track.getCodedHeight(),
+    track.getRotation(),
+  ]);
+  const rotated = rotation === 90 || rotation === 270;
+  const displayWidth = rotated ? codedH : codedW;
+  const displayHeight = rotated ? codedW : codedH;
+  workerScope.postMessage({
+    type: "probe_done",
+    jobId: req.jobId,
+    probe: {
+      codedWidth: codedW,
+      codedHeight: codedH,
+      displayWidth,
+      displayHeight,
+      rotation,
+      isVertical: displayHeight > displayWidth,
+    },
+  });
+};
+
 const captureThumbnailsFromTrack = async (
   track: NonNullable<Awaited<ReturnType<Input["getPrimaryVideoTrack"]>>>,
   duration: number,
   width: number,
   height: number,
 ): Promise<Blob[]> => {
-  const thumbW = 96;
-  const thumbH = Math.max(32, Math.round((thumbW * height) / width));
+  const { thumbW, thumbH } = getThumbSize(width, height);
   const canvas = new OffscreenCanvas(thumbW, thumbH);
   const ctx = canvas.getContext("2d", { alpha: false });
   if (!ctx) return [];
@@ -427,11 +483,27 @@ const handleIngest = async (req: IngestRequest) => {
     });
   }
 
-  const thumbW = 96;
-  const thumbH = Math.max(32, Math.round((thumbW * height) / width));
+  const { thumbW, thumbH } = getThumbSize(width, height);
   const thumbPromises: Promise<Blob>[] = [];
   const thumbIntervalSec = duration / FILMSTRIP_COUNT;
   let nextThumbSec = 0;
+
+  const captureThumbFromSource = (
+    source: VideoFrame | OffscreenCanvas,
+    srcW: number,
+    srcH: number,
+  ) => {
+    const tc = new OffscreenCanvas(thumbW, thumbH);
+    const tctx = tc.getContext("2d", { alpha: false });
+    if (!tctx) return;
+    const scale = Math.max(thumbW / srcW, thumbH / srcH);
+    const dw = srcW * scale;
+    const dh = srcH * scale;
+    tctx.drawImage(source, (thumbW - dw) / 2, (thumbH - dh) / 2, dw, dh);
+    thumbPromises.push(
+      tc.convertToBlob({ type: "image/jpeg", quality: 0.65 }),
+    );
+  };
 
   let encodeDequeueWaiter: (() => void) | null = null;
   let decodeDequeueWaiter: (() => void) | null = null;
@@ -482,32 +554,26 @@ const handleIngest = async (req: IngestRequest) => {
         const isKey = decodedFrameIndex % keyFrameEvery === 0;
         decodedFrameIndex++;
 
-        // Fire-and-forget async thumbnail on dedicated mini canvas (never stalls encode!)
-        if (thumbPromises.length < FILMSTRIP_COUNT && tsSec >= nextThumbSec) {
+        const shouldCaptureThumb =
+          thumbPromises.length < FILMSTRIP_COUNT && tsSec >= nextThumbSec;
+        if (shouldCaptureThumb) {
           nextThumbSec = (thumbPromises.length + 1) * thumbIntervalSec;
-          const tc = new OffscreenCanvas(thumbW, thumbH);
-          const tctx = tc.getContext("2d", { alpha: false });
-          if (tctx) {
-            drawCoverFrame(
-              frame,
-              frame.displayWidth || frame.codedWidth || thumbW,
-              frame.displayHeight || frame.codedHeight || thumbH,
-              tc,
-              tctx,
-            );
-            thumbPromises.push(
-              tc.convertToBlob({ type: "image/jpeg", quality: 0.65 }),
-            );
-          }
         }
 
-        // Zero-copy passthrough only for 8-bit SDR frames at exact dimensions; 10-bit/HDR/scaled frames normalize via 8-bit canvas
+        // Zero-copy passthrough only for 8-bit SDR frames at exact dimensions; 10-bit/HDR/rotated/scaled frames normalize via 8-bit canvas
         if (
           !needsCanvasResize &&
           isDirectEncodable8Bit(frame) &&
           frame.displayWidth === width &&
           frame.displayHeight === height
         ) {
+          if (shouldCaptureThumb) {
+            captureThumbFromSource(
+              frame,
+              frame.displayWidth || frame.codedWidth || thumbW,
+              frame.displayHeight || frame.codedHeight || thumbH,
+            );
+          }
           encoder.encode(frame, { keyFrame: isKey });
           frame.close();
         } else {
@@ -541,6 +607,10 @@ const handleIngest = async (req: IngestRequest) => {
                 resizeCanvas,
                 resizeCtx,
               );
+            }
+            // Capture upright, cropped thumbnail directly from normalized resizeCanvas
+            if (shouldCaptureThumb) {
+              captureThumbFromSource(resizeCanvas, width, height);
             }
             const resizedFrame = new VideoFrame(resizeCanvas, {
               timestamp: frame.timestamp,
@@ -900,7 +970,9 @@ self.onmessage = async (evt: MessageEvent<WorkerRequest>) => {
   }
 
   try {
-    if (req.type === "ingest") {
+    if (req.type === "probe") {
+      await handleProbe(req);
+    } else if (req.type === "ingest") {
       await handleIngest(req);
     } else if (req.type === "remux") {
       await handleRemux(req);

@@ -122,13 +122,15 @@ export const transcodeWithFfmpegFallback = async (
         throw new CancelledError();
       }
 
-      const level = width * height > 2_097_152 ? "5.1" : "4.2";
+      const evenW = Math.max(2, Math.round(width / 2) * 2);
+      const evenH = Math.max(2, Math.round(height / 2) * 2);
+      const level = evenW * evenH > 2_097_152 ? "5.1" : "4.2";
       const exitCode = await ffmpeg.exec([
         "-i",
         inputName,
         "-an",
         "-vf",
-        `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1`,
+        `scale=${evenW}:${evenH}:force_original_aspect_ratio=increase,crop=${evenW}:${evenH},setsar=1`,
         "-c:v",
         "libx264",
         "-profile:v",

@@ -10,6 +10,9 @@ const Home = lazy(() =>
 const V2 = lazy(() =>
   import("./v2/V2").then((m) => ({ default: m.V2 })),
 );
+const V3Classic = lazy(() =>
+  import("@classic-v3").then((m) => ({ default: m.V3 })),
+);
 
 export const App = () => {
   const { pathname } = useLocation();
@@ -24,6 +27,9 @@ export const App = () => {
           </Link>
           <Link to="/about" className="link-button">
             <Icon name="home" /> <span className="no-mobile">About</span>
+          </Link>
+          <Link to="/v3-classic" className="link-button">
+            <Icon name="movie" /> <span className="no-mobile">Classic V3</span>
           </Link>
           <Link to="/v2" className="link-button">
             <Icon name="history" /> <span className="no-mobile">Legacy V2</span>
@@ -40,6 +46,7 @@ export const App = () => {
         <Routes>
           <Route path="/" element={<Studio />} />
           <Route path="/v3" element={<Studio />} />
+          <Route path="/v3-classic" element={<V3Classic />} />
           <Route path="/about" element={<Home />} />
           <Route path="/v2" element={<V2 />} />
         </Routes>
