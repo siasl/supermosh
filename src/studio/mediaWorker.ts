@@ -477,10 +477,7 @@ const handleIngest = async (req: IngestRequest) => {
   let resizeCtx: OffscreenCanvasRenderingContext2D | null = null;
   if (needsCanvasResize) {
     resizeCanvas = new OffscreenCanvas(width, height);
-    resizeCtx = resizeCanvas.getContext("2d", {
-      alpha: false,
-      desynchronized: true,
-    });
+    resizeCtx = resizeCanvas.getContext("2d", { alpha: false });
   }
 
   const { thumbW, thumbH } = getThumbSize(width, height);
@@ -510,7 +507,7 @@ const handleIngest = async (req: IngestRequest) => {
 
   const encoder = new VideoEncoder({
     output: (chunk, meta) => {
-      if (meta?.decoderConfig && !outputDecoderConfig) {
+      if (meta?.decoderConfig && (!outputDecoderConfig || !outputDecoderConfig.description)) {
         outputDecoderConfig = cloneDecoderConfig(meta.decoderConfig);
       }
       const data = new Uint8Array(chunk.byteLength);
@@ -579,10 +576,7 @@ const handleIngest = async (req: IngestRequest) => {
         } else {
           if (!resizeCanvas || !resizeCtx) {
             resizeCanvas = new OffscreenCanvas(width, height);
-            resizeCtx = resizeCanvas.getContext("2d", {
-              alpha: false,
-              desynchronized: true,
-            });
+            resizeCtx = resizeCanvas.getContext("2d", { alpha: false });
           }
           if (resizeCtx) {
             if (rotation !== 0) {
