@@ -10,8 +10,11 @@ const cancelledFallbackJobs = new Set<string>();
 // Serialize FFmpeg.wasm exec calls since one WASM instance handles one command at a time
 let queueTail: Promise<void> = Promise.resolve();
 
+const BASE_PREFIX = (import.meta.env.BASE_URL || "/").replace(/\/$/, "");
+
 const FFMPEG_CORE_BASES = [
   ...(import.meta.env.DEV ? ["/node_modules/@ffmpeg/core/dist/esm"] : []),
+  BASE_PREFIX || ".",
   "https://unpkg.com/@ffmpeg/core@0.12.10/dist/esm",
   "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm",
 ];
