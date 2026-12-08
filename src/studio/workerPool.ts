@@ -13,6 +13,7 @@ import {
 } from "./packetSlab";
 import type {
   ExportVideoCodec,
+  FitMode,
   IngestMode,
   MoshPacket,
   SequencePlan,
@@ -97,8 +98,13 @@ const ingestCache = new Map<string, CachedIngest>();
 const activeWorkers = new Map<string, Worker>();
 const cancelledPoolJobs = new Set<string>();
 
-const makeCacheKey = (file: File, width: number, height: number) =>
-  `v2-1ref:${file.name}:${file.size}:${file.lastModified}:${width}x${height}`;
+const makeCacheKey = (
+  file: File,
+  width: number,
+  height: number,
+  fitMode: FitMode,
+) =>
+  `v3-1ref:${file.name}:${file.size}:${file.lastModified}:${width}x${height}:${fitMode}`;
 
 const createWorker = () =>
   new Worker(new URL("./mediaWorker.ts", import.meta.url), {
@@ -183,6 +189,7 @@ const runWorkerIngestOnce = async (
   existingDecoderConfig: VideoDecoderConfig | null,
   onProgress: (p: number) => void,
   forceTranscode: boolean,
+  fitMode: FitMode,
 ): Promise<WorkerAttempt> => {
   await acquireSlot();
   try {
@@ -261,6 +268,7 @@ const runWorkerIngestOnce = async (
         file,
         width,
         height,
+        fitMode,
         existingDescription: existingDesc,
         forceTranscode,
       });
@@ -279,10 +287,11 @@ export const ingestMediaInWorker = async (
   onProgress: (p: number) => void,
   forceTranscode = false,
   onStage?: (stage: string) => void,
+  fitMode: FitMode = "contain",
 ): Promise<WorkerIngestResult> => {
   cancelledPoolJobs.delete(jobId);
 
-  const cacheKey = `${makeCacheKey(file, width, height)}:${forceTranscode ? "hw" : "auto"}`;
+  const cacheKey = `${makeCacheKey(file, width, height, fitMode)}:${forceTranscode ? "hw" : "auto"}`;
   const cached = ingestCache.get(cacheKey);
   if (cached) {
     onProgress(1);
@@ -304,6 +313,7 @@ export const ingestMediaInWorker = async (
     existingDecoderConfig,
     onProgress,
     forceTranscode,
+    fitMode,
   );
 
   if (firstAttempt.ok) {
@@ -325,6 +335,7 @@ export const ingestMediaInWorker = async (
     height,
     onProgress,
     onStage,
+    fitMode,
   );
 
   if (cancelledPoolJobs.has(jobId)) {
@@ -341,6 +352,7 @@ export const ingestMediaInWorker = async (
     existingDecoderConfig,
     (p) => onProgress(0.85 + p * 0.15),
     forceTranscode,
+    fitMode,
   );
 
   if (!secondAttempt.ok) {

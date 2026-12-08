@@ -22,6 +22,8 @@ export type MediaStatus = "converting" | "ready" | "error";
 
 export type IngestMode = "direct" | "hardware" | "ffmpeg" | "cached";
 
+export type FitMode = "contain" | "cover";
+
 export type MediaItem = {
   id: string;
   name: string;
@@ -39,6 +41,7 @@ export type MediaItem = {
   durationSec: number;
   width: number;
   height: number;
+  fitMode?: FitMode;
   status: MediaStatus;
   statusDetail?: string;
   progress: number;

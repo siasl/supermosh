@@ -16,6 +16,7 @@ type MediaBinProps = {
   onDeleteMedia: (mediaId: string) => void;
   onCancelConversion: (mediaId: string) => void;
   onRetryConversion: (mediaId: string) => void;
+  onToggleFitMode: (mediaId: string) => void;
   onResizeAll: () => void;
 };
 
@@ -38,6 +39,7 @@ export const MediaBin = memo(function MediaBin({
   onDeleteMedia,
   onCancelConversion,
   onRetryConversion,
+  onToggleFitMode,
   onResizeAll,
 }: MediaBinProps) {
   const anyConverting = medias.some((m) => m.status === "converting");
@@ -260,6 +262,21 @@ export const MediaBin = memo(function MediaBin({
                           aria-label={`Add ${media.name} to timeline`}
                         >
                           <PlusIcon size={15} />
+                        </button>
+                        <button
+                          type="button"
+                          className="nle-btn nle-btn-xs nle-mono"
+                          onClick={() => onToggleFitMode(media.id)}
+                          title={
+                            (media.fitMode ?? "contain") === "contain"
+                              ? "Fit: keeps original aspect ratio (letterboxed inside timeline). Click to switch to Fill (crop)."
+                              : "Fill: crops clip to fill timeline frame. Click to switch to Fit (keep aspect ratio)."
+                          }
+                          aria-label={`Switch ${media.name} framing between Fit and Fill`}
+                        >
+                          {(media.fitMode ?? "contain") === "contain"
+                            ? "Fit"
+                            : "Fill"}
                         </button>
                         <button
                           type="button"

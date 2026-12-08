@@ -31,6 +31,7 @@ type IngestRequest = {
   file: File;
   width: number;
   height: number;
+  fitMode?: "contain" | "cover";
   existingDescription?: Uint8Array | null;
   forceTranscode?: boolean;
 };
@@ -225,14 +226,20 @@ const pickEncoderConfig = async (
   );
 };
 
-const drawCoverFrame = (
+const drawFittedFrame = (
   source: VideoFrame | VideoSample,
   srcW: number,
   srcH: number,
   canvas: OffscreenCanvas,
   ctx: OffscreenCanvasRenderingContext2D,
+  fitMode: "contain" | "cover",
 ) => {
-  const scale = Math.max(canvas.width / srcW, canvas.height / srcH);
+  ctx.fillStyle = "#000000";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const scale =
+    fitMode === "contain"
+      ? Math.min(canvas.width / srcW, canvas.height / srcH)
+      : Math.max(canvas.width / srcW, canvas.height / srcH);
   const drawW = srcW * scale;
   const drawH = srcH * scale;
   const dx = (canvas.width - drawW) / 2;
@@ -310,12 +317,13 @@ const captureThumbnailsFromTrack = async (
   const blobs: Blob[] = [];
   for await (const sample of sink.samplesAtTimestamps(timestamps)) {
     if (!sample) continue;
-    drawCoverFrame(
+    drawFittedFrame(
       sample,
       sample.displayWidth || sample.codedWidth || thumbW,
       sample.displayHeight || sample.codedHeight || thumbH,
       canvas,
       ctx,
+      "contain",
     );
     sample.close();
     blobs.push(
@@ -327,7 +335,15 @@ const captureThumbnailsFromTrack = async (
 
 const handleIngest = async (req: IngestRequest) => {
   const t0 = performance.now();
-  const { jobId, file, width, height, existingDescription, forceTranscode } = req;
+  const {
+    jobId,
+    file,
+    width,
+    height,
+    fitMode = "contain",
+    existingDescription,
+    forceTranscode,
+  } = req;
 
   const input = new Input({
     formats: ALL_FORMATS,
@@ -564,6 +580,8 @@ const handleIngest = async (req: IngestRequest) => {
           }
           if (resizeCtx) {
             if (rotation !== 0) {
+              resizeCtx.fillStyle = "#000000";
+              resizeCtx.fillRect(0, 0, width, height);
               resizeCtx.save();
               resizeCtx.translate(width / 2, height / 2);
               resizeCtx.rotate((rotation * Math.PI) / 180);
@@ -572,18 +590,22 @@ const handleIngest = async (req: IngestRequest) => {
               const srcH = frame.codedHeight;
               const targetW = rotated ? height : width;
               const targetH = rotated ? width : height;
-              const scale = Math.max(targetW / srcW, targetH / srcH);
+              const scale =
+                fitMode === "contain"
+                  ? Math.min(targetW / srcW, targetH / srcH)
+                  : Math.max(targetW / srcW, targetH / srcH);
               const dw = srcW * scale;
               const dh = srcH * scale;
               resizeCtx.drawImage(frame, -dw / 2, -dh / 2, dw, dh);
               resizeCtx.restore();
             } else {
-              drawCoverFrame(
+              drawFittedFrame(
                 frame,
                 frame.displayWidth || frame.codedWidth,
                 frame.displayHeight || frame.codedHeight,
                 resizeCanvas,
                 resizeCtx,
+                fitMode,
               );
             }
             // Capture upright, cropped thumbnail directly from normalized resizeCanvas
@@ -874,7 +896,7 @@ const handleBake = async (req: BakeRequest) => {
     quality: QUALITY_HIGH,
     ...encodeOpts,
     keyFrameInterval: 2,
-    transform: { width, height, fit: "cover" },
+    transform: { width, height, fit: "contain" },
   });
 
   output.addVideoTrack(sampleSource);

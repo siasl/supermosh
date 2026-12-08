@@ -33,6 +33,7 @@ import { ShortcutsModal } from "./ShortcutsModal";
 import { Timeline } from "./Timeline";
 import {
   type ExportVideoCodec,
+  type FitMode,
   type MediaItem,
   type MonitorMode,
   RESOLUTION_PRESETS,
@@ -226,12 +227,17 @@ export const Studio = () => {
       targetH: number,
       forceTranscode = false,
       sourceOverride?: File,
+      fitModeOverride?: FitMode,
     ) => {
+      const effectiveFitMode: FitMode =
+        fitModeOverride ?? item.fitMode ?? "contain";
+
       setMedias((prev) =>
         prev.map((m) =>
           m.id === item.id
             ? {
                 ...m,
+                fitMode: effectiveFitMode,
                 status: "converting",
                 statusDetail: "Worker H.264",
                 progress: 0,
@@ -261,6 +267,7 @@ export const Studio = () => {
               ),
             );
           },
+          effectiveFitMode,
         );
 
         // If a hardware-encoded clip finishes with a different avcC description than an
@@ -311,6 +318,7 @@ export const Studio = () => {
           durationSec: result.durationSec,
           width: targetW,
           height: targetH,
+          fitMode: effectiveFitMode,
           status: "ready",
           statusDetail: "",
           progress: 1,
@@ -397,6 +405,7 @@ export const Studio = () => {
           durationSec: 0,
           width: targetW,
           height: targetH,
+          fitMode: "contain",
           status: "converting",
           progress: 0,
           error: "",
@@ -458,10 +467,54 @@ export const Studio = () => {
         (m.width !== projectWidth || m.height !== projectHeight),
     );
     await Promise.all(
-      toResize.map((m) => convertMediaItem(m, projectWidth, projectHeight)),
+      toResize.map((m) =>
+        convertMediaItem(m, projectWidth, projectHeight, false, undefined, m.fitMode),
+      ),
     );
     clearExportArtifacts();
   }, [projectWidth, projectHeight, convertMediaItem, clearExportArtifacts]);
+
+  const applyProjectResolution = useCallback(
+    (nextW: number, nextH: number) => {
+      userPickedResolutionRef.current = true;
+      setProjectWidth(nextW);
+      setProjectHeight(nextH);
+      clearExportArtifacts();
+
+      const toConform = mediasRef.current.filter(
+        (m) => m.status === "ready" && (m.width !== nextW || m.height !== nextH),
+      );
+      if (toConform.length > 0) {
+        setDecoderConfig(null);
+        decoderConfigRef.current = null;
+        void Promise.all(
+          toConform.map((m) =>
+            convertMediaItem(m, nextW, nextH, false, undefined, m.fitMode),
+          ),
+        );
+      }
+    },
+    [clearExportArtifacts, convertMediaItem],
+  );
+
+  const handleToggleFitMode = useCallback(
+    (mediaId: string) => {
+      const item = mediasRef.current.find((m) => m.id === mediaId);
+      if (!item || item.status !== "ready") return;
+      const nextFit: FitMode =
+        (item.fitMode ?? "contain") === "contain" ? "cover" : "contain";
+      void convertMediaItem(
+        item,
+        projectWidth,
+        projectHeight,
+        true,
+        undefined,
+        nextFit,
+      );
+      clearExportArtifacts();
+    },
+    [projectWidth, projectHeight, convertMediaItem, clearExportArtifacts],
+  );
 
   const appendClip = useCallback(
     (
@@ -1186,10 +1239,7 @@ export const Studio = () => {
                 (p) => p.label === e.target.value,
               );
               if (preset) {
-                userPickedResolutionRef.current = true;
-                setProjectWidth(preset.width);
-                setProjectHeight(preset.height);
-                clearExportArtifacts();
+                applyProjectResolution(preset.width, preset.height);
               }
             }}
           >
@@ -1222,10 +1272,7 @@ export const Studio = () => {
             type="button"
             className={`nle-icon-btn${projectHeight > projectWidth ? " is-toggled" : ""}`}
             onClick={() => {
-              userPickedResolutionRef.current = true;
-              setProjectWidth(projectHeight);
-              setProjectHeight(projectWidth);
-              clearExportArtifacts();
+              applyProjectResolution(projectHeight, projectWidth);
             }}
             aria-pressed={projectHeight > projectWidth}
             aria-label="Swap portrait and landscape orientation"
@@ -1358,6 +1405,7 @@ export const Studio = () => {
             onDeleteMedia={deleteMedia}
             onCancelConversion={cancelConversion}
             onRetryConversion={retryConversion}
+            onToggleFitMode={handleToggleFitMode}
             onResizeAll={handleResizeAll}
           />
 

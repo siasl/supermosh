@@ -1,6 +1,7 @@
 import type { FFmpeg } from "@ffmpeg/ffmpeg";
 
 import { CancelledError } from "./engine";
+import type { FitMode } from "./types";
 
 let ffmpegInstance: FFmpeg | null = null;
 let ffmpegLoadPromise: Promise<FFmpeg> | null = null;
@@ -82,6 +83,7 @@ export const transcodeWithFfmpegFallback = async (
   height: number,
   onProgress: (p: number) => void,
   onStage?: (stage: string) => void,
+  fitMode: FitMode = "contain",
 ): Promise<File> => {
   const previous = queueTail;
   let releaseQueue: () => void = () => {};
@@ -128,12 +130,16 @@ export const transcodeWithFfmpegFallback = async (
       const evenW = Math.max(2, Math.round(width / 2) * 2);
       const evenH = Math.max(2, Math.round(height / 2) * 2);
       const level = evenW * evenH > 2_097_152 ? "5.1" : "4.2";
+      const vf =
+        fitMode === "contain"
+          ? `scale=${evenW}:${evenH}:force_original_aspect_ratio=decrease,pad=${evenW}:${evenH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1`
+          : `scale=${evenW}:${evenH}:force_original_aspect_ratio=increase,crop=${evenW}:${evenH},setsar=1`;
       const exitCode = await ffmpeg.exec([
         "-i",
         inputName,
         "-an",
         "-vf",
-        `scale=${evenW}:${evenH}:force_original_aspect_ratio=increase,crop=${evenW}:${evenH},setsar=1`,
+        vf,
         "-c:v",
         "libx264",
         "-profile:v",

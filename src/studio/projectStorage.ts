@@ -5,7 +5,7 @@ import {
   packRawPacketsToSlab,
   unpackSlabToPackets,
 } from "./packetSlab";
-import type { IngestMode, MediaItem, TimelineClip } from "./types";
+import type { FitMode, IngestMode, MediaItem, TimelineClip } from "./types";
 
 const DB_NAME = "supermosh-studio-v1";
 const DB_VERSION = 1;
@@ -40,6 +40,7 @@ type PersistedMediaRecord = {
   durationSec: number;
   width: number;
   height: number;
+  fitMode?: FitMode;
   ingestMs?: number;
   ingestMode?: IngestMode;
 };
@@ -136,6 +137,7 @@ export const saveMediaRecord = async (item: MediaItem): Promise<boolean> => {
     durationSec: item.durationSec,
     width: item.width,
     height: item.height,
+    fitMode: item.fitMode ?? "contain",
     ingestMs: item.ingestMs,
     ingestMode: item.ingestMode,
   };
@@ -241,6 +243,7 @@ export const loadWorkspaceFromStorage =
           durationSec: rec.durationSec,
           width: rec.width,
           height: rec.height,
+          fitMode: rec.fitMode ?? "contain",
           status: "ready",
           statusDetail: "",
           progress: 1,
