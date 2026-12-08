@@ -29,6 +29,7 @@ import {
   type MonitorMode,
   RESOLUTION_PRESETS,
   type TimelineClip,
+  type TrimPreview,
 } from "./types";
 import {
   bakePlanInWorker,
@@ -70,6 +71,7 @@ export const Studio = () => {
   );
   const [monitorMode, setMonitorMode] = useState<MonitorMode>("program");
   const [playheadFrame, setPlayheadFrame] = useState(0);
+  const [trimPreview, setTrimPreview] = useState<TrimPreview | null>(null);
   const [bloomSyncTime, setBloomSyncTime] = useState(true);
 
   const [drawerTab, setDrawerTab] = useState<"media" | "inspector">("media");
@@ -1176,6 +1178,8 @@ export const Studio = () => {
             playheadFrame={playheadFrame}
             onPlayheadChange={setPlayheadFrame}
             sourceMedia={sourceMedia}
+            medias={medias}
+            trimPreview={trimPreview}
             projectWidth={projectWidth}
             projectHeight={projectHeight}
             onInsertSourceClip={handleInsertSourceClip}
@@ -1190,6 +1194,7 @@ export const Studio = () => {
             projectHeight={projectHeight}
             canSplit={canSplit}
             onUpdateClip={updateClip}
+            onTrimPreviewChange={setTrimPreview}
             onMoveClip={moveClipBy}
             onSplitAtPlayhead={splitAtPlayhead}
             onDuplicateClip={duplicateClip}
@@ -1207,6 +1212,7 @@ export const Studio = () => {
           onPlayheadChange={handleTimelinePlayhead}
           onUpdateClip={updateClip}
           onBeginTrim={recordHistorySnapshot}
+          onTrimPreviewChange={setTrimPreview}
           onReorderClips={reorderClips}
           onDropMedia={handleDropMediaOnTimeline}
           onSplitAtPlayhead={splitAtPlayhead}

@@ -9,7 +9,13 @@ import {
   SplitIcon,
   TrashIcon,
 } from "./Icons";
-import { ClipEffect, ClipLayout, MediaItem, TimelineClip } from "./types";
+import {
+  ClipEffect,
+  ClipLayout,
+  MediaItem,
+  TimelineClip,
+  TrimPreview,
+} from "./types";
 
 type InspectorProps = {
   selectedLayout: ClipLayout | null;
@@ -20,6 +26,7 @@ type InspectorProps = {
   projectHeight: number;
   canSplit: boolean;
   onUpdateClip: (clipId: string, patch: Partial<TimelineClip>) => void;
+  onTrimPreviewChange: (preview: TrimPreview | null) => void;
   onMoveClip: (clipId: string, direction: -1 | 1) => void;
   onSplitAtPlayhead: () => void;
   onDuplicateClip: (clipId: string) => void;
@@ -43,6 +50,7 @@ export const Inspector = memo(function Inspector({
   projectHeight,
   canSplit,
   onUpdateClip,
+  onTrimPreviewChange,
   onMoveClip,
   onSplitAtPlayhead,
   onDuplicateClip,
@@ -397,11 +405,27 @@ export const Inspector = memo(function Inspector({
                   min={0}
                   max={Math.max(0, selectedLayout.clip.to - 1)}
                   value={selectedLayout.clip.from}
-                  onChange={(e) =>
-                    onUpdateClip(selectedLayout.clip.id, {
-                      from: e.target.valueAsNumber,
+                  onPointerDown={() =>
+                    onTrimPreviewChange({
+                      clipId: selectedLayout.clip.id,
+                      mediaId: selectedLayout.media.id,
+                      edge: "in",
+                      frame: selectedLayout.clip.from,
                     })
                   }
+                  onChange={(e) => {
+                    const nextFrom = e.target.valueAsNumber;
+                    onUpdateClip(selectedLayout.clip.id, { from: nextFrom });
+                    onTrimPreviewChange({
+                      clipId: selectedLayout.clip.id,
+                      mediaId: selectedLayout.media.id,
+                      edge: "in",
+                      frame: nextFrom,
+                    });
+                  }}
+                  onPointerUp={() => onTrimPreviewChange(null)}
+                  onPointerCancel={() => onTrimPreviewChange(null)}
+                  onBlur={() => onTrimPreviewChange(null)}
                 />
 
                 <div className="nle-field-row">
@@ -424,11 +448,27 @@ export const Inspector = memo(function Inspector({
                   min={selectedLayout.clip.from + 1}
                   max={selectedLayout.media.pkts.length}
                   value={selectedLayout.clip.to}
-                  onChange={(e) =>
-                    onUpdateClip(selectedLayout.clip.id, {
-                      to: e.target.valueAsNumber,
+                  onPointerDown={() =>
+                    onTrimPreviewChange({
+                      clipId: selectedLayout.clip.id,
+                      mediaId: selectedLayout.media.id,
+                      edge: "out",
+                      frame: Math.max(0, selectedLayout.clip.to - 1),
                     })
                   }
+                  onChange={(e) => {
+                    const nextTo = e.target.valueAsNumber;
+                    onUpdateClip(selectedLayout.clip.id, { to: nextTo });
+                    onTrimPreviewChange({
+                      clipId: selectedLayout.clip.id,
+                      mediaId: selectedLayout.media.id,
+                      edge: "out",
+                      frame: Math.max(0, nextTo - 1),
+                    });
+                  }}
+                  onPointerUp={() => onTrimPreviewChange(null)}
+                  onPointerCancel={() => onTrimPreviewChange(null)}
+                  onBlur={() => onTrimPreviewChange(null)}
                 />
 
                 {selectedLayout.clip.effect === "stretch" && (

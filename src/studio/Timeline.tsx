@@ -9,7 +9,12 @@ import {
   ZoomInIcon,
   ZoomOutIcon,
 } from "./Icons";
-import type { ClipLayout, SequencePlan, TimelineClip } from "./types";
+import type {
+  ClipLayout,
+  SequencePlan,
+  TimelineClip,
+  TrimPreview,
+} from "./types";
 
 type TimelineProps = {
   plan: SequencePlan;
@@ -25,6 +30,7 @@ type TimelineProps = {
     recordHistory?: boolean,
   ) => void;
   onBeginTrim: () => void;
+  onTrimPreviewChange: (preview: TrimPreview | null) => void;
   onReorderClips: (fromIndex: number, toIndex: number) => void;
   onDropMedia: (mediaId: string, insertAtIndex?: number) => void;
   onSplitAtPlayhead: () => void;
@@ -38,6 +44,7 @@ type TimelineProps = {
 
 type TrimDragState = {
   clipId: string;
+  mediaId: string;
   edge: "left" | "right";
   startX: number;
   origFrom: number;
@@ -350,6 +357,7 @@ export const Timeline = ({
   onPlayheadChange,
   onUpdateClip,
   onBeginTrim,
+  onTrimPreviewChange,
   onReorderClips,
   onDropMedia,
   onSplitAtPlayhead,
@@ -413,6 +421,7 @@ export const Timeline = ({
       e.currentTarget.setPointerCapture(e.pointerId);
       trimRef.current = {
         clipId: item.clip.id,
+        mediaId: item.media.id,
         edge,
         startX: e.clientX,
         origFrom: item.clip.from,
@@ -421,8 +430,24 @@ export const Timeline = ({
         maxFrames: item.media.pkts.length,
         effect: item.clip.effect,
       };
+      onTrimPreviewChange({
+        clipId: item.clip.id,
+        mediaId: item.media.id,
+        edge:
+          item.clip.effect === "glide"
+            ? "bloom"
+            : edge === "left"
+              ? "in"
+              : "out",
+        frame:
+          item.clip.effect === "glide"
+            ? item.clip.duration
+            : edge === "left"
+              ? item.clip.from
+              : Math.max(0, item.clip.to - 1),
+      });
     },
-    [onBeginTrim, onSelectClip],
+    [onBeginTrim, onSelectClip, onTrimPreviewChange],
   );
 
   const moveTrim = useCallback(
@@ -442,31 +467,53 @@ export const Timeline = ({
           ),
         );
         onUpdateClip(state.clipId, { duration: nextDuration }, false);
+        onTrimPreviewChange({
+          clipId: state.clipId,
+          mediaId: state.mediaId,
+          edge: "bloom",
+          frame: nextDuration,
+        });
       } else if (state.edge === "left") {
         const nextFrom = Math.max(
           0,
           Math.min(state.origTo - 1, state.origFrom + deltaFrames),
         );
         onUpdateClip(state.clipId, { from: nextFrom }, false);
+        onTrimPreviewChange({
+          clipId: state.clipId,
+          mediaId: state.mediaId,
+          edge: "in",
+          frame: nextFrom,
+        });
       } else {
         const nextTo = Math.max(
           state.origFrom + 1,
           Math.min(state.maxFrames, state.origTo + deltaFrames),
         );
         onUpdateClip(state.clipId, { to: nextTo }, false);
+        onTrimPreviewChange({
+          clipId: state.clipId,
+          mediaId: state.mediaId,
+          edge: "out",
+          frame: Math.max(0, nextTo - 1),
+        });
       }
     },
-    [onUpdateClip],
+    [onUpdateClip, onTrimPreviewChange],
   );
 
-  const endTrim = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
-    const state = trimRef.current;
-    if (!state) return;
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-    trimRef.current = null;
-  }, []);
+  const endTrim = useCallback(
+    (e: React.PointerEvent<HTMLButtonElement>) => {
+      const state = trimRef.current;
+      if (!state) return;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      trimRef.current = null;
+      onTrimPreviewChange(null);
+    },
+    [onTrimPreviewChange],
+  );
 
   const handleSelectAndScrub = useCallback(
     (id: string, clientX: number) => {

@@ -22,7 +22,12 @@ import {
   parseAvccNalTypes,
 } from "./liveDecoder";
 import { areDescriptionsEqual } from "./packetSlab";
-import type { MediaItem, MonitorMode, SequencePlan } from "./types";
+import type {
+  MediaItem,
+  MonitorMode,
+  SequencePlan,
+  TrimPreview,
+} from "./types";
 
 type MonitorProps = {
   mode: MonitorMode;
@@ -32,6 +37,8 @@ type MonitorProps = {
   playheadFrame: number;
   onPlayheadChange: (frame: number) => void;
   sourceMedia: MediaItem | null;
+  medias: MediaItem[];
+  trimPreview: TrimPreview | null;
   projectWidth: number;
   projectHeight: number;
   onInsertSourceClip: (
@@ -44,6 +51,39 @@ type MonitorProps = {
 
 let sourceStreamVersionCounter = 100_000;
 
+const buildMediaDecodableStream = (media: MediaItem): DecodableStream => {
+  const pkts = media.pkts;
+  const prevKeyIndex = buildPrevKeyIndex(pkts);
+  const version = sourceStreamVersionCounter++;
+  return {
+    version,
+    length: pkts.length,
+    prevKeyIndex,
+    getChunk: (i: number) => {
+      const pkt = pkts[i];
+      if (!pkt) return null;
+      return new EncodedVideoChunk({
+        type: pkt.type,
+        timestamp: i * 1000,
+        duration: Math.max(1, Math.round(pkt.duration * 1_000_000)),
+        data: pkt.data,
+      });
+    },
+    getDebugInfo: (i: number) => {
+      const pkt = pkts[i];
+      if (!pkt) return null;
+      return {
+        index: i,
+        clipName: media.name,
+        sourceFrame: i,
+        type: pkt.type,
+        byteLength: pkt.data.byteLength,
+        nalTypes: parseAvccNalTypes(pkt.data),
+      };
+    },
+  };
+};
+
 export const Monitor = ({
   mode,
   onModeChange,
@@ -52,6 +92,8 @@ export const Monitor = ({
   playheadFrame,
   onPlayheadChange,
   sourceMedia,
+  medias,
+  trimPreview,
   projectWidth,
   projectHeight,
   onInsertSourceClip,
@@ -116,37 +158,37 @@ export const Monitor = ({
   // Build O(1) DecodableStream for Source clip scrubbing
   const sourceStream = useMemo<DecodableStream | null>(() => {
     if (!sourceMedia || sourceMedia.pkts.length === 0) return null;
-    const pkts = sourceMedia.pkts;
-    const prevKeyIndex = buildPrevKeyIndex(pkts);
-    const version = sourceStreamVersionCounter++;
-    return {
-      version,
-      length: pkts.length,
-      prevKeyIndex,
-      getChunk: (i: number) => {
-        const pkt = pkts[i];
-        if (!pkt) return null;
-        return new EncodedVideoChunk({
-          type: pkt.type,
-          timestamp: i * 1000,
-          duration: Math.max(1, Math.round(pkt.duration * 1_000_000)),
-          data: pkt.data,
-        });
-      },
-      getDebugInfo: (i: number) => {
-        const pkt = pkts[i];
-        if (!pkt) return null;
-        return {
-          index: i,
-          clipName: sourceMedia.name,
-          sourceFrame: i,
-          type: pkt.type,
-          byteLength: pkt.data.byteLength,
-          nalTypes: parseAvccNalTypes(pkt.data),
-        };
-      },
-    };
+    return buildMediaDecodableStream(sourceMedia);
   }, [sourceMedia?.id, sourceMedia?.name, sourceMedia?.pkts]);
+
+  // Memoized DecodableStream for live Final Cut Pro-style trim edge preview
+  const trimMedia = useMemo(
+    () =>
+      trimPreview
+        ? medias.find((m) => m.id === trimPreview.mediaId) ?? null
+        : null,
+    [medias, trimPreview?.mediaId],
+  );
+
+  const trimMediaStream = useMemo<DecodableStream | null>(() => {
+    if (!trimMedia || trimMedia.pkts.length === 0) return null;
+    return buildMediaDecodableStream(trimMedia);
+  }, [trimMedia?.id, trimMedia?.name, trimMedia?.pkts]);
+
+  const trimBloomLayout = useMemo(
+    () =>
+      trimPreview && trimPreview.edge === "bloom"
+        ? plan.clips.find((cl) => cl.clip.id === trimPreview.clipId) ?? null
+        : null,
+    [plan.clips, trimPreview?.clipId, trimPreview?.edge],
+  );
+
+  // Pause playback automatically when user starts trimming an edge
+  useEffect(() => {
+    if (trimPreview && isPlaying) {
+      setIsPlaying(false);
+    }
+  }, [trimPreview, isPlaying]);
 
   // Reset source marks when switching source clip
   useEffect(() => {
@@ -176,11 +218,41 @@ export const Monitor = ({
     };
   }, []);
 
-  // Decode current frame when paused/scrubbing (playback drives decoder directly from rAF)
+  // Decode current frame when paused/scrubbing or live-previewing a trim handle
   useEffect(() => {
-    if (isPlaying) return;
     const dec = decoderRef.current;
     if (!dec) return;
+
+    // Live trim preview takes priority while dragging a clip's In/Out/Bloom handle
+    if (trimPreview) {
+      if (trimPreview.edge === "bloom") {
+        if (decoderConfig && programStream.length > 0 && trimBloomLayout) {
+          const target = Math.max(
+            0,
+            Math.min(programStream.length - 1, trimBloomLayout.endFrame - 1),
+          );
+          setDecodeWarning("");
+          dec.requestFrame(programStream, decoderConfig, target, false);
+        }
+        return;
+      }
+      if (trimMediaStream && trimMedia?.decoderConfig) {
+        const target = Math.max(
+          0,
+          Math.min(trimMediaStream.length - 1, trimPreview.frame),
+        );
+        setDecodeWarning("");
+        dec.requestFrame(
+          trimMediaStream,
+          trimMedia.decoderConfig,
+          target,
+          false,
+        );
+      }
+      return;
+    }
+
+    if (isPlaying) return;
 
     if (mode === "program") {
       if (!decoderConfig || programStream.length === 0) return;
@@ -200,6 +272,10 @@ export const Monitor = ({
       );
     }
   }, [
+    trimPreview,
+    trimMediaStream,
+    trimMedia?.decoderConfig,
+    trimBloomLayout,
     mode,
     decoderConfig,
     programStream,
@@ -450,13 +526,30 @@ export const Monitor = ({
     ] ?? null;
 
   const displayFps =
-    mode === "source" && sourceMedia ? sourceMedia.fps : plan.fps;
-  const displayFrame = mode === "source" ? sourceFrame : playheadFrame;
+    trimPreview && trimPreview.edge !== "bloom" && trimMedia
+      ? trimMedia.fps
+      : mode === "source" && sourceMedia
+        ? sourceMedia.fps
+        : plan.fps;
+  const displayFrame = trimPreview
+    ? trimPreview.edge === "bloom"
+      ? Math.max(0, (trimBloomLayout?.endFrame ?? 1) - 1)
+      : trimPreview.frame
+    : mode === "source"
+      ? sourceFrame
+      : playheadFrame;
   const displayTotal =
-    mode === "source" ? sourceMedia?.pkts.length ?? 0 : plan.totalFrames;
+    trimPreview && trimPreview.edge !== "bloom" && trimMedia
+      ? trimMedia.pkts.length
+      : mode === "source"
+        ? sourceMedia?.pkts.length ?? 0
+        : plan.totalFrames;
 
-  const currentPacketType =
-    mode === "source"
+  const currentPacketType = trimPreview
+    ? trimPreview.edge === "bloom"
+      ? "delta"
+      : trimMedia?.pkts[trimPreview.frame]?.type ?? null
+    : mode === "source"
       ? sourceMedia?.pkts[sourceFrame]?.type ?? null
       : activePacket
         ? activePacket.keptKeyframe
@@ -471,6 +564,7 @@ export const Monitor = ({
     sourceMedia.height === projectHeight;
 
   const showCanvas =
+    Boolean(trimPreview && (trimMediaStream || (trimBloomLayout && decoderConfig))) ||
     (mode === "program" && plan.totalFrames > 0 && Boolean(decoderConfig)) ||
     (mode === "source" &&
       Boolean(sourceMedia) &&
@@ -501,17 +595,30 @@ export const Monitor = ({
         </div>
 
         <div className="nle-monitor-status">
-          <span
-            className="nle-count-tag nle-mono"
-            title="Active sequence frame dimensions"
-          >
-            {projectHeight > projectWidth
-              ? `Vertical ${projectWidth}x${projectHeight}`
-              : projectHeight === projectWidth
-                ? `Square ${projectWidth}x${projectHeight}`
-                : `${projectWidth}x${projectHeight}`}
-          </span>
-          {mode === "program" && plan.totalFrames > 0 && (
+          {trimPreview ? (
+            <span
+              className="nle-status-pill nle-status-info nle-mono"
+              title="Live trim edge preview (releases back to playhead)"
+            >
+              {trimPreview.edge === "in"
+                ? `TRIM IN · f${trimPreview.frame}`
+                : trimPreview.edge === "out"
+                  ? `TRIM OUT · f${trimPreview.frame}`
+                  : `TRIM BLOOM · ${trimPreview.frame}f`}
+            </span>
+          ) : (
+            <span
+              className="nle-count-tag nle-mono"
+              title="Active sequence frame dimensions"
+            >
+              {projectHeight > projectWidth
+                ? `Vertical ${projectWidth}x${projectHeight}`
+                : projectHeight === projectWidth
+                  ? `Square ${projectWidth}x${projectHeight}`
+                  : `${projectWidth}x${projectHeight}`}
+            </span>
+          )}
+          {!trimPreview && mode === "program" && plan.totalFrames > 0 && (
             <span
               className="nle-status-pill nle-status-ok"
               title="Real-time WebCodecs hardware H.264 decoder active"

@@ -94,6 +94,13 @@ export type SequencePlan = {
 
 export type MonitorMode = "program" | "source";
 
+export type TrimPreview = {
+  clipId: string;
+  mediaId: string;
+  edge: "in" | "out" | "bloom";
+  frame: number;
+};
+
 export type ResolutionPreset = {
   label: string;
   width: number;
