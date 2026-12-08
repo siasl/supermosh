@@ -100,30 +100,41 @@ const isDirectEncodable8Bit = (frame: VideoFrame): boolean => {
   return true;
 };
 
+const buildCleanDecoderConfig = (
+  sourceConfig: VideoDecoderConfig,
+  hardwareAcceleration: HardwareAcceleration,
+): VideoDecoderConfig => ({
+  codec: sourceConfig.codec,
+  ...(sourceConfig.codedWidth ? { codedWidth: sourceConfig.codedWidth } : {}),
+  ...(sourceConfig.codedHeight ? { codedHeight: sourceConfig.codedHeight } : {}),
+  ...(sourceConfig.displayAspectWidth
+    ? { displayAspectWidth: sourceConfig.displayAspectWidth }
+    : {}),
+  ...(sourceConfig.displayAspectHeight
+    ? { displayAspectHeight: sourceConfig.displayAspectHeight }
+    : {}),
+  ...(sourceConfig.description ? { description: sourceConfig.description } : {}),
+  hardwareAcceleration,
+});
+
 const pickDecoderConfig = async (
   sourceConfig: VideoDecoderConfig,
 ): Promise<VideoDecoderConfig> => {
-  const hwCandidate: VideoDecoderConfig = {
-    ...sourceConfig,
-    hardwareAcceleration: "prefer-hardware",
-  };
+  const hwCandidate = buildCleanDecoderConfig(sourceConfig, "prefer-hardware");
   try {
     const hwSupport = await VideoDecoder.isConfigSupported(hwCandidate);
     if (hwSupport.supported) {
-      return hwSupport.config ?? hwCandidate;
+      return hwCandidate;
     }
   } catch {
     // Fall through to software/default preference
   }
 
-  const swCandidate: VideoDecoderConfig = {
-    ...sourceConfig,
-    hardwareAcceleration: "no-preference",
-  };
+  const swCandidate = buildCleanDecoderConfig(sourceConfig, "no-preference");
   try {
     const swSupport = await VideoDecoder.isConfigSupported(swCandidate);
     if (swSupport.supported) {
-      return swSupport.config ?? swCandidate;
+      return swCandidate;
     }
   } catch {
     // Handled below
@@ -854,38 +865,19 @@ const pickBakeEncodeOptions = async (
   return { hardwareAcceleration: "no-preference" };
 };
 
-const pickBakeDecoderConfig = async (
-  baseConfig: VideoDecoderConfig,
-): Promise<VideoDecoderConfig> => {
-  const swCandidate: VideoDecoderConfig = {
-    ...baseConfig,
-    hardwareAcceleration: "prefer-software",
-  };
-  try {
-    const support = await VideoDecoder.isConfigSupported(swCandidate);
-    if (support.supported) {
-      return support.config ?? swCandidate;
-    }
-  } catch {
-    // Safari / Firefox without SW H.264 decoder
-  }
-  return {
-    ...baseConfig,
-    hardwareAcceleration: "no-preference",
-  };
-};
-
-const handleBake = async (req: BakeRequest) => {
-  const t0 = performance.now();
-  const { jobId, packed, decoderConfig, width, height, codec } = req;
-  const packets = unpackSlabToPackets(packed);
-  if (packets.length === 0) throw new Error("No packets to bake.");
-
-  const [encodeOpts, resolvedBakeDecoderConfig] = await Promise.all([
-    pickBakeEncodeOptions(codec, width, height),
-    pickBakeDecoderConfig(decoderConfig),
-  ]);
-
+const runBakeAttempt = async (
+  jobId: string,
+  packets: ReturnType<typeof unpackSlabToPackets>,
+  decoderConfig: VideoDecoderConfig,
+  decoderAccel: HardwareAcceleration,
+  encodeOpts: {
+    hardwareAcceleration: HardwareAcceleration;
+    latencyMode?: LatencyMode;
+  },
+  width: number,
+  height: number,
+  codec: VideoCodec,
+): Promise<ArrayBuffer> => {
   const output = new Output({
     format: new Mp4OutputFormat(),
     target: new BufferTarget(),
@@ -902,7 +894,7 @@ const handleBake = async (req: BakeRequest) => {
   output.addVideoTrack(sampleSource);
   await output.start();
 
-  // Decoupled async queue so GPU VideoDecoder runs ahead while VideoSampleSource encodes
+  // Decoupled async queue so VideoDecoder runs ahead while VideoSampleSource encodes
   const frameQueue: { frame: VideoFrame; timestamp: number; duration: number }[] = [];
   const fedTimings: { timestamp: number; duration: number }[] = [];
   let queueNotify: (() => void) | null = null;
@@ -922,8 +914,23 @@ const handleBake = async (req: BakeRequest) => {
     if (fn) fn();
   };
 
+  const drainQueuedFrames = () => {
+    while (frameQueue.length > 0) {
+      const leftover = frameQueue.shift();
+      try {
+        leftover?.frame.close();
+      } catch {
+        // ignore
+      }
+    }
+  };
+
   const decoder = new VideoDecoder({
     output: (frame) => {
+      if (fatalError) {
+        frame.close();
+        return;
+      }
       const timing = fedTimings.shift();
       frameQueue.push({
         frame,
@@ -943,49 +950,57 @@ const handleBake = async (req: BakeRequest) => {
   });
 
   decoder.addEventListener("dequeue", notifyDequeue);
-
-  // Prefer tolerant software H.264 decoder on Chromium across OSes, degrading to "no-preference"
-  // on Safari/Firefox builds without a software H.264 decoder.
-  decoder.configure(resolvedBakeDecoderConfig);
+  decoder.configure(buildCleanDecoderConfig(decoderConfig, decoderAccel));
 
   const total = packets.length;
   let bakedCount = 0;
   let lastProgressAt = 0;
 
-  // Consumer: wraps VideoFrame directly in zero-copy VideoSample -> hardware encoder
+  // Consumer: wraps VideoFrame directly in zero-copy VideoSample -> encoder.
+  // Never rejects unhandled: stores any encode error in consumerError and returns cleanly.
+  let consumerError: Error | null = null;
   const consumerPromise = (async () => {
-    while (true) {
-      if (fatalError) throw fatalError;
-      const item = frameQueue.shift();
-      if (!item) {
-        if (decodeDone) break;
-        await new Promise<void>((resolve) => {
-          queueNotify = resolve;
+    try {
+      while (true) {
+        if (fatalError) return;
+        const item = frameQueue.shift();
+        if (!item) {
+          if (decodeDone) break;
+          await new Promise<void>((resolve) => {
+            queueNotify = resolve;
+          });
+          continue;
+        }
+
+        const sample = new VideoSample(item.frame, {
+          timestamp: item.timestamp,
+          duration: item.duration,
         });
-        continue;
-      }
+        try {
+          await sampleSource.add(sample);
+        } finally {
+          sample.close();
+          item.frame.close();
+        }
 
-      const sample = new VideoSample(item.frame, {
-        timestamp: item.timestamp,
-        duration: item.duration,
-      });
-      try {
-        await sampleSource.add(sample);
-      } finally {
-        sample.close();
-        item.frame.close();
+        bakedCount++;
+        const now = performance.now();
+        if (
+          now - lastProgressAt >= PROGRESS_INTERVAL_MS ||
+          bakedCount === total
+        ) {
+          lastProgressAt = now;
+          postProgress(jobId, Math.min(0.98, bakedCount / total));
+        }
       }
-
-      bakedCount++;
-      const now = performance.now();
-      if (now - lastProgressAt >= PROGRESS_INTERVAL_MS || bakedCount === total) {
-        lastProgressAt = now;
-        postProgress(jobId, Math.min(0.98, bakedCount / total));
-      }
+    } catch (err) {
+      consumerError = err instanceof Error ? err : new Error(String(err));
+      fatalError = consumerError;
+      notifyDequeue();
     }
   })();
 
-  // Producer: feeds moshed packets into hardware VideoDecoder
+  // Producer: feeds moshed packets into VideoDecoder
   try {
     for (let i = 0; i < total; i++) {
       if (fatalError) throw fatalError;
@@ -1010,6 +1025,7 @@ const handleBake = async (req: BakeRequest) => {
         }),
       );
     }
+    if (fatalError) throw fatalError;
     await decoder.flush();
   } finally {
     decodeDone = true;
@@ -1019,13 +1035,62 @@ const handleBake = async (req: BakeRequest) => {
     } catch {
       // ignore
     }
+    await consumerPromise;
+    drainQueuedFrames();
   }
 
-  await consumerPromise;
-  await output.finalize();
+  if (consumerError) throw consumerError;
+  if (fatalError) throw fatalError;
 
+  await output.finalize();
   const buffer = output.target.buffer;
   if (!buffer) throw new Error("Bake produced an empty MP4 buffer.");
+  return buffer;
+};
+
+const handleBake = async (req: BakeRequest) => {
+  const t0 = performance.now();
+  const { jobId, packed, decoderConfig, width, height, codec } = req;
+  const packets = unpackSlabToPackets(packed);
+  if (packets.length === 0) throw new Error("No packets to bake.");
+
+  const encodeOpts = await pickBakeEncodeOptions(codec, width, height);
+
+  // Try prefer-software first (most tolerant on Windows/Linux Chrome), then cleanly retry
+  // no-preference / prefer-hardware (macOS Chrome & Safari reject prefer-software on configure()).
+  const decoderTiers: HardwareAcceleration[] = [
+    "prefer-software",
+    "no-preference",
+    "prefer-hardware",
+  ];
+
+  let buffer: ArrayBuffer | null = null;
+  let lastErr: unknown = null;
+
+  for (const accel of decoderTiers) {
+    try {
+      buffer = await runBakeAttempt(
+        jobId,
+        packets,
+        decoderConfig,
+        accel,
+        encodeOpts,
+        width,
+        height,
+        codec,
+      );
+      break;
+    } catch (err) {
+      lastErr = err;
+      // Retry next decoder acceleration tier
+    }
+  }
+
+  if (!buffer) {
+    throw lastErr instanceof Error
+      ? lastErr
+      : new Error(String(lastErr ?? "Bake failed."));
+  }
 
   const elapsedMs = Math.round(performance.now() - t0);
   postProgress(jobId, 1);
