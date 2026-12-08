@@ -21,6 +21,8 @@ import type {
 export type WorkerIngestResult = {
   poster: string;
   thumbnails: string[];
+  thumbnailBlobs: Blob[];
+  packedSlab: PacketSlab;
   pkts: MoshPacket[];
   keyframeIndices: number[];
   decoderConfig: VideoDecoderConfig;
@@ -39,6 +41,8 @@ export type WorkerBinaryResult = {
 type CachedIngest = {
   poster: string;
   thumbnails: string[];
+  thumbnailBlobs: Blob[];
+  packedSlab: PacketSlab;
   pkts: MoshPacket[];
   keyframeIndices: number[];
   decoderConfig: VideoDecoderConfig;
@@ -217,6 +221,8 @@ const runWorkerIngestOnce = async (
             result: {
               poster,
               thumbnails,
+              thumbnailBlobs: msg.thumbnails,
+              packedSlab: msg.packed,
               pkts,
               keyframeIndices,
               decoderConfig: msg.decoderConfig,

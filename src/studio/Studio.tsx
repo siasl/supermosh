@@ -21,6 +21,14 @@ import { Inspector } from "./Inspector";
 import { MediaBin } from "./MediaBin";
 import { Monitor } from "./Monitor";
 import { areDescriptionsEqual } from "./packetSlab";
+import {
+  clearSavedWorkspace,
+  deleteMediaRecord,
+  loadWorkspaceFromStorage,
+  type PersistedProject,
+  saveMediaRecord,
+  saveProjectState,
+} from "./projectStorage";
 import { ShortcutsModal } from "./ShortcutsModal";
 import { Timeline } from "./Timeline";
 import {
@@ -73,6 +81,9 @@ export const Studio = () => {
   const [playheadFrame, setPlayheadFrame] = useState(0);
   const [trimPreview, setTrimPreview] = useState<TrimPreview | null>(null);
   const [bloomSyncTime, setBloomSyncTime] = useState(true);
+  const [saveStatus, setSaveStatus] = useState<
+    "idle" | "saving" | "saved" | "restored" | "quota"
+  >("idle");
 
   const [drawerTab, setDrawerTab] = useState<"media" | "inspector">("media");
 
@@ -94,10 +105,41 @@ export const Studio = () => {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const userPickedResolutionRef = useRef(false);
+  const hasHydratedRef = useRef(false);
   const mediasRef = useRef(medias);
   mediasRef.current = medias;
   const decoderConfigRef = useRef(decoderConfig);
   decoderConfigRef.current = decoderConfig;
+
+  // Restore autosaved project + packet slabs from IndexedDB on mount (<50ms, zero re-transcode)
+  useEffect(() => {
+    let cancelled = false;
+    void loadWorkspaceFromStorage().then((restored) => {
+      if (cancelled) return;
+      if (restored) {
+        const { project, medias: restoredMedias } = restored;
+        userPickedResolutionRef.current = project.userPickedResolution;
+        setProjectWidth(project.projectWidth);
+        setProjectHeight(project.projectHeight);
+        setBloomSyncTime(project.bloomSyncTime);
+        setDecoderConfig(project.decoderConfig);
+        decoderConfigRef.current = project.decoderConfig;
+        setMedias(restoredMedias);
+        mediasRef.current = restoredMedias;
+        setClips(project.clips);
+        setPlayheadFrame(Math.max(0, project.playheadFrame));
+        setSelectedClipId(project.selectedClipId);
+        setActiveSourceMediaId(
+          project.activeSourceMediaId ?? restoredMedias[0]?.id ?? null,
+        );
+        setSaveStatus("restored");
+      }
+      hasHydratedRef.current = true;
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const plan = useMemo(() => buildSequencePlan(clips, medias), [clips, medias]);
 
@@ -255,31 +297,36 @@ export const Studio = () => {
           setDecoderConfig((prev) => prev ?? result.decoderConfig);
         }
 
+        const readyItem: MediaItem = {
+          ...item,
+          compatibleFile: result.compatibleFile ?? item.compatibleFile,
+          poster: result.poster,
+          thumbnails: result.thumbnails,
+          thumbnailBlobs: result.thumbnailBlobs,
+          packedSlab: result.packedSlab,
+          pkts: result.pkts,
+          keyframeIndices: result.keyframeIndices,
+          decoderConfig: result.decoderConfig,
+          fps: result.fps,
+          durationSec: result.durationSec,
+          width: targetW,
+          height: targetH,
+          status: "ready",
+          statusDetail: "",
+          progress: 1,
+          error: "",
+          ingestMs: result.elapsedMs,
+          ingestMode: result.mode,
+        };
+
         setMedias((prev) =>
-          prev.map((m) =>
-            m.id === item.id
-              ? {
-                  ...m,
-                  compatibleFile: result.compatibleFile ?? m.compatibleFile,
-                  poster: result.poster,
-                  thumbnails: result.thumbnails,
-                  pkts: result.pkts,
-                  keyframeIndices: result.keyframeIndices,
-                  decoderConfig: result.decoderConfig,
-                  fps: result.fps,
-                  durationSec: result.durationSec,
-                  width: targetW,
-                  height: targetH,
-                  status: "ready",
-                  statusDetail: "",
-                  progress: 1,
-                  error: "",
-                  ingestMs: result.elapsedMs,
-                  ingestMode: result.mode,
-                }
-              : m,
-          ),
+          prev.map((m) => (m.id === item.id ? { ...m, ...readyItem } : m)),
         );
+
+        // Persist packet slab + thumbnails once to IndexedDB so reloads/sleep restore instantly
+        void saveMediaRecord(readyItem).then((ok) => {
+          if (!ok) setSaveStatus("quota");
+        });
       } catch (err) {
         const message =
           err instanceof Error ? err.message : "Failed to decode video.";
@@ -596,12 +643,41 @@ export const Studio = () => {
   const deleteMedia = useCallback(
     (mediaId: string) => {
       cancelWorkerJob(mediaId);
+      void deleteMediaRecord(mediaId);
       setMedias((prev) => prev.filter((m) => m.id !== mediaId));
       commitClips((prev) => prev.filter((c) => c.mediaId !== mediaId));
       setActiveSourceMediaId((prev) => (prev === mediaId ? null : prev));
     },
     [commitClips],
   );
+
+  const handleResetProject = useCallback(() => {
+    if (
+      mediasRef.current.length > 0 &&
+      !window.confirm("Clear all clips, timeline edits, and autosaved project?")
+    ) {
+      return;
+    }
+    for (const m of mediasRef.current) {
+      cancelWorkerJob(m.id);
+      if (m.url) URL.revokeObjectURL(m.url);
+      for (const t of m.thumbnails) URL.revokeObjectURL(t);
+    }
+    setMedias([]);
+    setClips([]);
+    setPast([]);
+    setFuture([]);
+    setDecoderConfig(null);
+    decoderConfigRef.current = null;
+    setSelectedClipId(null);
+    setActiveSourceMediaId(null);
+    setPlayheadFrame(0);
+    setTrimPreview(null);
+    userPickedResolutionRef.current = false;
+    clearExportArtifacts();
+    setSaveStatus("idle");
+    void clearSavedWorkspace();
+  }, [clearExportArtifacts]);
 
   const cancelConversion = useCallback((mediaId: string) => {
     cancelWorkerJob(mediaId);
@@ -845,6 +921,90 @@ export const Studio = () => {
     },
     [activeDecoderConfig, plan, projectWidth, projectHeight],
   );
+
+  // Build latest lightweight project snapshot (2-5 KB) for IndexedDB autosave
+  const readyMediaOrderKey = useMemo(
+    () =>
+      medias
+        .filter((m) => m.status === "ready")
+        .map((m) => m.id)
+        .join(","),
+    [medias],
+  );
+
+  const latestProjectRef = useRef<PersistedProject | null>(null);
+  latestProjectRef.current = {
+    version: 1,
+    savedAt: Date.now(),
+    projectWidth,
+    projectHeight,
+    userPickedResolution: userPickedResolutionRef.current,
+    bloomSyncTime,
+    decoderConfig: activeDecoderConfig,
+    clips,
+    mediaOrder: readyMediaOrderKey ? readyMediaOrderKey.split(",") : [],
+    playheadFrame,
+    selectedClipId,
+    activeSourceMediaId,
+  };
+
+  // Debounced autosave on any timeline/project change
+  useEffect(() => {
+    if (!hasHydratedRef.current) return;
+    if (!readyMediaOrderKey && clips.length === 0) return;
+
+    setSaveStatus("saving");
+    const timer = window.setTimeout(() => {
+      const snap = latestProjectRef.current;
+      if (!snap) return;
+      void saveProjectState({ ...snap, savedAt: Date.now() }).then((ok) => {
+        setSaveStatus(ok ? "saved" : "quota");
+      });
+    }, 350);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    projectWidth,
+    projectHeight,
+    bloomSyncTime,
+    activeDecoderConfig,
+    clips,
+    readyMediaOrderKey,
+    selectedClipId,
+    activeSourceMediaId,
+  ]);
+
+  // Flush immediately before tab sleep/hide/discard, and warn only if a clip is mid-conversion
+  useEffect(() => {
+    const flushNow = () => {
+      if (!hasHydratedRef.current) return;
+      const snap = latestProjectRef.current;
+      if (!snap || (snap.mediaOrder.length === 0 && snap.clips.length === 0)) {
+        return;
+      }
+      void saveProjectState({ ...snap, savedAt: Date.now() });
+    };
+
+    const onVisChange = () => {
+      if (document.visibilityState === "hidden") flushNow();
+    };
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      flushNow();
+      if (mediasRef.current.some((m) => m.status === "converting")) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisChange);
+    window.addEventListener("pagehide", flushNow);
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisChange);
+      window.removeEventListener("pagehide", flushNow);
+      window.removeEventListener("beforeunload", onBeforeUnload);
+    };
+  }, []);
 
   // Global NLE keyboard shortcuts
   useEffect(() => {
@@ -1103,6 +1263,37 @@ export const Studio = () => {
         </div>
 
         <div className="nle-topbar-right">
+          {saveStatus !== "idle" && (
+            <span
+              className={`nle-count-tag nle-mono${
+                saveStatus === "quota" ? " nle-text-warn" : ""
+              }`}
+              title={
+                saveStatus === "quota"
+                  ? "Browser storage limit reached; edits stay in RAM only"
+                  : "Project and media clips autosave locally in IndexedDB"
+              }
+            >
+              {saveStatus === "saving"
+                ? "Saving..."
+                : saveStatus === "restored"
+                  ? "Restored"
+                  : saveStatus === "quota"
+                    ? "RAM only"
+                    : "Saved"}
+            </span>
+          )}
+
+          <button
+            type="button"
+            className="nle-btn nle-btn-sm"
+            disabled={medias.length === 0 && clips.length === 0}
+            onClick={handleResetProject}
+            title="Clear current project and autosaved clips"
+          >
+            <span>New</span>
+          </button>
+
           <button
             type="button"
             className="nle-icon-btn"

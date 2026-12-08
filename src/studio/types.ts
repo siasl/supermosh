@@ -1,3 +1,5 @@
+import type { PacketSlab } from "./packetSlab";
+
 export type MoshPacket = {
   readonly data: Uint8Array;
   readonly type: "key" | "delta";
@@ -28,6 +30,8 @@ export type MediaItem = {
   url: string;
   poster: string;
   thumbnails: string[];
+  thumbnailBlobs?: Blob[];
+  packedSlab?: PacketSlab;
   pkts: MoshPacket[];
   keyframeIndices: number[];
   decoderConfig: VideoDecoderConfig | null;
