@@ -2,6 +2,7 @@ import "./Studio.css";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { AboutModal } from "./AboutModal";
 import {
   buildSequencePlan,
   clampClipToMedia,
@@ -101,6 +102,7 @@ export const Studio = () => {
   // Modals & drag state
   const [exportOpen, setExportOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1123,7 +1125,7 @@ export const Studio = () => {
         return;
       }
 
-      if (isInput || exportOpen || shortcutsOpen) return;
+      if (isInput || exportOpen || shortcutsOpen || aboutOpen) return;
 
       switch (e.key) {
         case " ":
@@ -1189,6 +1191,7 @@ export const Studio = () => {
     redo,
     exportOpen,
     shortcutsOpen,
+    aboutOpen,
     plan.totalFrames,
     canSplit,
     splitAtPlayhead,
@@ -1248,6 +1251,7 @@ export const Studio = () => {
   }, [selectedClipId, deleteClip]);
   const handleCloseExport = useCallback(() => setExportOpen(false), []);
   const handleCloseShortcuts = useCallback(() => setShortcutsOpen(false), []);
+  const handleCloseAbout = useCallback(() => setAboutOpen(false), []);
 
   return (
     <div className="nle-shell">
@@ -1261,14 +1265,13 @@ export const Studio = () => {
           </h1>
 
           <nav className="nle-topbar-nav" aria-label="Workspace navigation">
-            <a
-              href="https://github.com/siasl/supermosh#readme"
-              target="_blank"
-              rel="noreferrer"
+            <button
+              type="button"
               className="nle-nav-link"
+              onClick={() => setAboutOpen(true)}
             >
               About
-            </a>
+            </button>
           </nav>
         </div>
 
@@ -1534,6 +1537,8 @@ export const Studio = () => {
         open={shortcutsOpen}
         onClose={handleCloseShortcuts}
       />
+
+      <AboutModal open={aboutOpen} onClose={handleCloseAbout} />
 
       {isDraggingFiles && (
         <div className="nle-drop-overlay" aria-hidden="true">

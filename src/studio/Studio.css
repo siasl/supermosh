@@ -156,22 +156,32 @@ body:has(.nle-shell) {
   align-items: center;
   gap: 4px;
   margin-left: 8px;
-  padding-left: 10px;
+  padding: 0 0 0 10px;
   border-left: 1px solid var(--nle-hairline);
+  background: transparent;
+  filter: none;
 }
 
 .nle-nav-link {
   color: var(--nle-text-sec);
+  background: transparent;
+  border: none;
+  font-family: inherit;
   text-decoration: none;
   padding: 4px 8px;
   border-radius: var(--nle-radius-sm);
   font-size: 12px;
+  font-weight: 500;
   transition: background-color 120ms ease, color 120ms ease;
 }
 
 .nle-nav-link:hover {
   background: var(--nle-surface-hover);
   color: var(--nle-text);
+}
+
+.nle-brand-link {
+  text-decoration: none;
 }
 
 .nle-divider {
@@ -1731,6 +1741,176 @@ body:has(.nle-shell) {
   .nle-export-summary {
     grid-template-columns: 1fr;
   }
+}
+
+/* ---------- About / In-App README ---------- */
+
+.nle-modal-lg {
+  width: min(820px, 94vw);
+  max-height: 86dvh;
+  display: flex;
+  flex-direction: column;
+}
+
+.nle-modal-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.nle-readme-scroll {
+  overflow-y: auto;
+  flex: 1;
+  min-height: 0;
+}
+
+.nle-about-page {
+  height: auto;
+  min-height: 100dvh;
+  max-height: none;
+  overflow: auto;
+}
+
+.nle-about-page-body {
+  flex: 1;
+  padding: 24px 16px 48px;
+  display: flex;
+  justify-content: center;
+}
+
+.nle-about-card {
+  width: min(820px, 100%);
+  background: var(--nle-panel);
+  border: 1px solid var(--nle-hairline);
+  border-radius: var(--nle-radius-md);
+  padding: 24px 28px;
+}
+
+.nle-readme {
+  color: var(--nle-text);
+  font-size: 13px;
+  line-height: 1.6;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.nle-readme-h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--nle-text);
+  letter-spacing: -0.01em;
+}
+
+.nle-readme-h2 {
+  margin: 12px 0 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--nle-hairline);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--nle-text);
+}
+
+.nle-readme-h3 {
+  margin: 6px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--nle-accent-text);
+}
+
+.nle-readme-p {
+  margin: 0;
+  color: var(--nle-text-sec);
+}
+
+.nle-readme-quote {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--nle-accent-bright);
+  background: var(--nle-surface);
+  border-radius: 0 var(--nle-radius-sm) var(--nle-radius-sm) 0;
+  color: var(--nle-text);
+}
+
+.nle-readme-link {
+  color: var(--nle-accent-text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.nle-readme-link:hover {
+  color: var(--nle-accent-bright);
+}
+
+.nle-readme-code {
+  background: var(--nle-surface);
+  border: 1px solid var(--nle-hairline);
+  border-radius: 3px;
+  padding: 1px 5px;
+  font-size: 11.5px;
+  color: var(--nle-text);
+}
+
+.nle-readme-pre {
+  margin: 0;
+  padding: 10px 12px;
+  background: var(--nle-bg);
+  border: 1px solid var(--nle-hairline);
+  border-radius: var(--nle-radius-sm);
+  overflow-x: auto;
+  font-size: 12px;
+  color: var(--nle-text);
+}
+
+.nle-readme-list {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--nle-text-sec);
+}
+
+.nle-readme-sublist {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.nle-readme-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--nle-hairline);
+  border-radius: var(--nle-radius-sm);
+}
+
+.nle-readme-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  text-align: left;
+}
+
+.nle-readme-table th {
+  background: var(--nle-surface);
+  color: var(--nle-text);
+  font-weight: 600;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--nle-hairline);
+}
+
+.nle-readme-table td {
+  padding: 7px 10px;
+  border-top: 1px solid var(--nle-hairline);
+  color: var(--nle-text-sec);
+  vertical-align: top;
+}
+
+.nle-readme-table tbody tr:first-child td {
+  border-top: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
