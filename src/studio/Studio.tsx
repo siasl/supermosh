@@ -755,11 +755,13 @@ export const Studio = () => {
     [appendClip],
   );
 
-  // Active packet at playhead for Split & Bloom Here
+  // Active packet at playhead for Split, Bloom Here, and Clear Glitch Here
   const activePacket = plan.packets[playheadFrame] ?? null;
-  const activeClipLayout = activePacket
-    ? plan.clips.find((cl) => cl.clip.id === activePacket.clipId) ?? null
-    : null;
+  const activeClipIndex = activePacket
+    ? plan.clips.findIndex((cl) => cl.clip.id === activePacket.clipId)
+    : -1;
+  const activeClipLayout =
+    activeClipIndex >= 0 ? plan.clips[activeClipIndex] : null;
 
   const canSplit = Boolean(
     activePacket &&
@@ -770,20 +772,57 @@ export const Studio = () => {
       activePacket.sourceFrame < activeClipLayout.clip.to,
   );
 
+  const canClearGlitch = Boolean(
+    activePacket &&
+      activeClipLayout &&
+      activeClipIndex > 0 &&
+      activeClipLayout.outputFrames >= 2,
+  );
+
+  const clearGlitchAtPlayhead = useCallback(() => {
+    if (!activePacket || !activeClipLayout || !canClearGlitch) return;
+    const orig = activeClipLayout.clip;
+    const offsetInClip = Math.max(0, playheadFrame - activeClipLayout.startFrame);
+    const defaultFade =
+      orig.fadeOutFrames !== undefined
+        ? orig.fadeOutFrames
+        : Math.min(15, Math.max(2, activeClipLayout.outputFrames - offsetInClip - 1));
+
+    if (offsetInClip <= 0) {
+      updateClip(orig.id, {
+        keepKeys: true,
+        moshDuration: 0,
+        fadeOutFrames: defaultFade,
+      });
+    } else {
+      updateClip(orig.id, {
+        keepKeys: false,
+        moshDuration: offsetInClip,
+        fadeOutFrames: defaultFade,
+      });
+    }
+    setSelectedClipId(orig.id);
+    setDrawerTab("inspector");
+  }, [activePacket, activeClipLayout, canClearGlitch, playheadFrame, updateClip]);
+
   const splitAtPlayhead = useCallback(() => {
     if (!activePacket || !activeClipLayout || !canSplit) return;
     const splitSourceFrame = activePacket.sourceFrame;
     const orig = activeClipLayout.clip;
+    const leftLen = Math.max(1, splitSourceFrame - orig.from);
+    const origMosh = orig.moshDuration ?? 0;
 
     const leftClip: TimelineClip = {
       ...orig,
       to: splitSourceFrame,
+      moshDuration: origMosh > 0 && origMosh < leftLen ? origMosh : 0,
     };
     const rightClip: TimelineClip = {
       ...orig,
       id: makeId(),
       from: splitSourceFrame,
       keepKeys: false,
+      moshDuration: origMosh > leftLen ? origMosh - leftLen : 0,
     };
 
     commitClips((prev) => {
@@ -1127,6 +1166,13 @@ export const Studio = () => {
             insertBloomAtPlayhead();
           }
           break;
+        case "c":
+        case "C":
+          if (canClearGlitch) {
+            e.preventDefault();
+            clearGlitchAtPlayhead();
+          }
+          break;
         case "Backspace":
         case "Delete":
           if (selectedClipId) {
@@ -1149,6 +1195,8 @@ export const Studio = () => {
     splitAtPlayhead,
     canInsertBloom,
     insertBloomAtPlayhead,
+    canClearGlitch,
+    clearGlitchAtPlayhead,
     selectedClipId,
     deleteClip,
   ]);
@@ -1447,6 +1495,7 @@ export const Studio = () => {
           selectedClipId={selectedClipId}
           canSplit={canSplit}
           canInsertBloom={canInsertBloom}
+          canClearGlitch={canClearGlitch}
           onSelectClip={handleSelectTimelineClip}
           onPlayheadChange={handleTimelinePlayhead}
           onUpdateClip={updateClip}
@@ -1456,6 +1505,7 @@ export const Studio = () => {
           onDropMedia={handleDropMediaOnTimeline}
           onSplitAtPlayhead={splitAtPlayhead}
           onInsertBloomAtPlayhead={insertBloomAtPlayhead}
+          onClearGlitchAtPlayhead={clearGlitchAtPlayhead}
           onInsertBloomCut={insertBloomCut}
           bloomSyncTime={bloomSyncTime}
           onToggleBloomSyncTime={() => setBloomSyncTime((v) => !v)}

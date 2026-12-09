@@ -125,11 +125,22 @@ export const ExportModal = memo(function ExportModal({
               a background worker. Fastest option, though playback can vary
               across external video players.
             </p>
+            {plan.requiresBake && (
+              <div className="nle-inline-alert nle-banner-warn" role="status">
+                <span>
+                  This sequence uses smooth glitch fades or mid-clip clean
+                  resets. Use Baked Standard Video below to include them in the
+                  exported file.
+                </span>
+              </div>
+            )}
             <div className="nle-export-card-actions">
               {!remuxUrl ? (
                 <button
                   type="button"
-                  className="nle-btn nle-btn-primary"
+                  className={
+                    plan.requiresBake ? "nle-btn" : "nle-btn nle-btn-primary"
+                  }
                   disabled={isRemuxing || plan.totalFrames === 0}
                   onClick={() => {
                     void onRemux();
@@ -142,7 +153,9 @@ export const ExportModal = memo(function ExportModal({
                 <a
                   href={remuxUrl}
                   download={`Supermosh_raw_${stamp}.mp4`}
-                  className="nle-btn nle-btn-primary"
+                  className={
+                    plan.requiresBake ? "nle-btn" : "nle-btn nle-btn-primary"
+                  }
                 >
                   <DownloadIcon size={14} />
                   <span>Download Raw MP4</span>
@@ -156,13 +169,18 @@ export const ExportModal = memo(function ExportModal({
             <div className="nle-export-card-head">
               <h3>Baked Standard Video (.mp4)</h3>
               <span className="nle-count-tag nle-text-ok nle-mono">
-                {bakeMs !== null ? `Baked in ${formatMs(bakeMs)}` : "Recommended"}
+                {bakeMs !== null
+                  ? `Baked in ${formatMs(bakeMs)}`
+                  : plan.requiresBake
+                    ? "Required for fades/resets"
+                    : "Recommended"}
               </span>
             </div>
             <p className="nle-help-text">
               Decodes and re-encodes directly from memory inside a hardware
-              WebCodecs worker so the exact datamosh uploads cleanly to
-              Premiere, Resolve, YouTube, and Instagram.
+              WebCodecs worker so the exact datamosh, smooth fades, and mid-clip
+              resets upload cleanly to Premiere, Resolve, YouTube, and
+              Instagram.
             </p>
 
             <div className="nle-field-row">
@@ -201,7 +219,11 @@ export const ExportModal = memo(function ExportModal({
             <div className="nle-export-card-actions">
               <button
                 type="button"
-                className="nle-btn"
+                className={
+                  plan.requiresBake && !bakedUrl
+                    ? "nle-btn nle-btn-primary"
+                    : "nle-btn"
+                }
                 disabled={isBaking || isRemuxing || plan.totalFrames === 0}
                 onClick={() => {
                   void onBake(codec);

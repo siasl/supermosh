@@ -174,7 +174,7 @@ export const Inspector = memo(function Inspector({
               </div>
             </div>
 
-            {/* Mosh / Keyframe Behavior */}
+            {/* Mosh / Keyframe Behavior + Glitch Duration & Fade Out */}
             <div className="nle-field-group">
               <span className="nle-label">Keyframe handling (Mosh switch)</span>
               {selectedIndex === 0 ? (
@@ -208,16 +208,313 @@ export const Inspector = memo(function Inspector({
                       onUpdateClip(selectedLayout.clip.id, { keepKeys: true })
                     }
                   >
-                    Clean Cut (Keep I-frames)
+                    Clean Cut
                   </button>
                 </div>
               )}
               {selectedIndex > 0 && (
                 <p className="nle-help-text">
                   {selectedLayout.clip.keepKeys
-                    ? "I-frames are preserved. The image resets cleanly at this cut."
+                    ? selectedLayout.clip.from > 0
+                      ? "Resets cleanly back to normal video at this split point."
+                      : "I-frames are preserved so the image resets cleanly at this cut."
                     : "I-frames are removed so this clip's motion vectors drag the previous image."}
                 </p>
+              )}
+
+              {/* Artifacting duration & smooth fade-out controls */}
+              {selectedIndex > 0 && selectedLayout.outputFrames >= 2 && (
+                <div className="nle-subpanel">
+                  {!selectedLayout.clip.keepKeys ? (
+                    <>
+                      <div className="nle-field-row">
+                        <span className="nle-label">Artifacting duration</span>
+                        {(selectedLayout.clip.moshDuration ?? 0) > 0 && (
+                          <span className="nle-mono nle-text-muted">
+                            {formatSeconds(
+                              (selectedLayout.clip.moshDuration ?? 0) /
+                                Math.max(1, selectedLayout.media.fps),
+                            )}
+                          </span>
+                        )}
+                      </div>
+                      <div className="nle-seg-group nle-seg-full">
+                        <button
+                          type="button"
+                          className={`nle-seg-btn${
+                            !(selectedLayout.clip.moshDuration ?? 0)
+                              ? " is-active"
+                              : ""
+                          }`}
+                          aria-pressed={!(selectedLayout.clip.moshDuration ?? 0)}
+                          onClick={() =>
+                            onUpdateClip(selectedLayout.clip.id, {
+                              moshDuration: 0,
+                            })
+                          }
+                        >
+                          Full clip
+                        </button>
+                        <button
+                          type="button"
+                          className={`nle-seg-btn${
+                            (selectedLayout.clip.moshDuration ?? 0) > 0
+                              ? " is-active is-clean"
+                              : ""
+                          }`}
+                          aria-pressed={(selectedLayout.clip.moshDuration ?? 0) > 0}
+                          onClick={() => {
+                            const defaultLimit = Math.max(
+                              1,
+                              Math.min(
+                                30,
+                                Math.floor(selectedLayout.outputFrames / 2),
+                              ),
+                            );
+                            onUpdateClip(selectedLayout.clip.id, {
+                              moshDuration: defaultLimit,
+                              fadeOutFrames:
+                                selectedLayout.clip.fadeOutFrames ?? 15,
+                            });
+                          }}
+                        >
+                          Clear after N frames
+                        </button>
+                      </div>
+
+                      {(selectedLayout.clip.moshDuration ?? 0) > 0 && (() => {
+                        const maxMosh = Math.max(
+                          1,
+                          selectedLayout.outputFrames - 1,
+                        );
+                        const curMosh = Math.min(
+                          maxMosh,
+                          selectedLayout.clip.moshDuration ?? 1,
+                        );
+                        const fadeFrames =
+                          selectedLayout.clip.fadeOutFrames ?? 0;
+                        const maxFade = Math.max(
+                          2,
+                          Math.min(180, selectedLayout.outputFrames - curMosh),
+                        );
+
+                        return (
+                          <>
+                            <div className="nle-field-row">
+                              <label
+                                htmlFor="inspector-mosh-dur"
+                                className="nle-label"
+                              >
+                                Keep glitch for (frames)
+                              </label>
+                              <span className="nle-mono nle-text-muted">
+                                {curMosh}f (
+                                {formatSeconds(
+                                  curMosh /
+                                    Math.max(1, selectedLayout.media.fps),
+                                )}
+                                )
+                              </span>
+                            </div>
+                            <div className="nle-slider-row">
+                              <input
+                                id="inspector-mosh-dur"
+                                type="range"
+                                className="nle-range"
+                                min={1}
+                                max={maxMosh}
+                                value={curMosh}
+                                onChange={(e) =>
+                                  onUpdateClip(selectedLayout.clip.id, {
+                                    moshDuration: e.target.valueAsNumber,
+                                  })
+                                }
+                              />
+                              <NumberInput
+                                value={curMosh}
+                                min={1}
+                                max={maxMosh}
+                                onChange={(moshDuration) =>
+                                  onUpdateClip(selectedLayout.clip.id, {
+                                    moshDuration,
+                                  })
+                                }
+                              />
+                            </div>
+
+                            <div className="nle-field-row">
+                              <span className="nle-label">How it clears</span>
+                            </div>
+                            <div className="nle-seg-group nle-seg-full">
+                              <button
+                                type="button"
+                                className={`nle-seg-btn${
+                                  fadeFrames === 0 ? " is-active" : ""
+                                }`}
+                                aria-pressed={fadeFrames === 0}
+                                onClick={() =>
+                                  onUpdateClip(selectedLayout.clip.id, {
+                                    fadeOutFrames: 0,
+                                  })
+                                }
+                              >
+                                Hard snap
+                              </button>
+                              <button
+                                type="button"
+                                className={`nle-seg-btn${
+                                  fadeFrames > 0 ? " is-active is-clean" : ""
+                                }`}
+                                aria-pressed={fadeFrames > 0}
+                                onClick={() =>
+                                  onUpdateClip(selectedLayout.clip.id, {
+                                    fadeOutFrames: Math.min(maxFade, 15),
+                                  })
+                                }
+                              >
+                                Smooth fade
+                              </button>
+                            </div>
+
+                            {fadeFrames > 0 && (
+                              <>
+                                <div className="nle-field-row">
+                                  <label
+                                    htmlFor="inspector-fade-len"
+                                    className="nle-label"
+                                  >
+                                    Fade length (frames)
+                                  </label>
+                                  <span className="nle-mono nle-text-muted">
+                                    {formatSeconds(
+                                      Math.min(maxFade, fadeFrames) /
+                                        Math.max(1, selectedLayout.media.fps),
+                                    )}
+                                  </span>
+                                </div>
+                                <div className="nle-slider-row">
+                                  <input
+                                    id="inspector-fade-len"
+                                    type="range"
+                                    className="nle-range"
+                                    min={2}
+                                    max={maxFade}
+                                    value={Math.min(maxFade, fadeFrames)}
+                                    onChange={(e) =>
+                                      onUpdateClip(selectedLayout.clip.id, {
+                                        fadeOutFrames: e.target.valueAsNumber,
+                                      })
+                                    }
+                                  />
+                                  <NumberInput
+                                    value={Math.min(maxFade, fadeFrames)}
+                                    min={2}
+                                    max={maxFade}
+                                    onChange={(fadeOutFrames) =>
+                                      onUpdateClip(selectedLayout.clip.id, {
+                                        fadeOutFrames,
+                                      })
+                                    }
+                                  />
+                                </div>
+                              </>
+                            )}
+                          </>
+                        );
+                      })()}
+                    </>
+                  ) : (
+                    (() => {
+                      const fadeFrames =
+                        selectedLayout.clip.fadeOutFrames ?? 0;
+                      const maxFade = Math.max(
+                        2,
+                        Math.min(180, selectedLayout.outputFrames - 1),
+                      );
+                      return (
+                        <>
+                          <div className="nle-field-row">
+                            <span className="nle-label">Clean transition</span>
+                          </div>
+                          <div className="nle-seg-group nle-seg-full">
+                            <button
+                              type="button"
+                              className={`nle-seg-btn${
+                                fadeFrames === 0 ? " is-active" : ""
+                              }`}
+                              aria-pressed={fadeFrames === 0}
+                              onClick={() =>
+                                onUpdateClip(selectedLayout.clip.id, {
+                                  fadeOutFrames: 0,
+                                })
+                              }
+                            >
+                              Hard snap
+                            </button>
+                            <button
+                              type="button"
+                              className={`nle-seg-btn${
+                                fadeFrames > 0 ? " is-active is-clean" : ""
+                              }`}
+                              aria-pressed={fadeFrames > 0}
+                              onClick={() =>
+                                onUpdateClip(selectedLayout.clip.id, {
+                                  fadeOutFrames: Math.min(maxFade, 15),
+                                })
+                              }
+                            >
+                              Smooth fade
+                            </button>
+                          </div>
+
+                          {fadeFrames > 0 && (
+                            <>
+                              <div className="nle-field-row">
+                                <label
+                                  htmlFor="inspector-cut-fade-len"
+                                  className="nle-label"
+                                >
+                                  Fade length (frames)
+                                </label>
+                                <span className="nle-mono nle-text-muted">
+                                  {formatSeconds(
+                                    Math.min(maxFade, fadeFrames) /
+                                      Math.max(1, selectedLayout.media.fps),
+                                  )}
+                                </span>
+                              </div>
+                              <div className="nle-slider-row">
+                                <input
+                                  id="inspector-cut-fade-len"
+                                  type="range"
+                                  className="nle-range"
+                                  min={2}
+                                  max={maxFade}
+                                  value={Math.min(maxFade, fadeFrames)}
+                                  onChange={(e) =>
+                                    onUpdateClip(selectedLayout.clip.id, {
+                                      fadeOutFrames: e.target.valueAsNumber,
+                                    })
+                                  }
+                                />
+                                <NumberInput
+                                  value={Math.min(maxFade, fadeFrames)}
+                                  min={2}
+                                  max={maxFade}
+                                  onChange={(fadeOutFrames) =>
+                                    onUpdateClip(selectedLayout.clip.id, {
+                                      fadeOutFrames,
+                                    })
+                                  }
+                                />
+                              </div>
+                            </>
+                          )}
+                        </>
+                      );
+                    })()
+                  )}
+                </div>
               )}
             </div>
 

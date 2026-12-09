@@ -22,6 +22,7 @@ type TimelineProps = {
   selectedClipId: string | null;
   canSplit: boolean;
   canInsertBloom: boolean;
+  canClearGlitch: boolean;
   onSelectClip: (clipId: string) => void;
   onPlayheadChange: (frame: number) => void;
   onUpdateClip: (
@@ -35,6 +36,7 @@ type TimelineProps = {
   onDropMedia: (mediaId: string, insertAtIndex?: number) => void;
   onSplitAtPlayhead: () => void;
   onInsertBloomAtPlayhead: () => void;
+  onClearGlitchAtPlayhead: () => void;
   onInsertBloomCut: (incomingClipId: string) => void;
   bloomSyncTime: boolean;
   onToggleBloomSyncTime: () => void;
@@ -199,7 +201,11 @@ const TimelineTracks = memo(function TimelineTracks({
                     <button
                       type="button"
                       className={`nle-seam-toggle ${
-                        item.clip.keepKeys ? "is-cut" : "is-mosh"
+                        item.clip.keepKeys
+                          ? item.cleanFadeLength > 0
+                            ? "is-fade"
+                            : "is-cut"
+                          : "is-mosh"
                       }`}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -207,7 +213,9 @@ const TimelineTracks = memo(function TimelineTracks({
                       }}
                       title={
                         item.clip.keepKeys
-                          ? "Clean cut (I-frames kept). Click to strip I-frames and datamosh."
+                          ? item.cleanFadeLength > 0
+                            ? `Smooth fade clean (${item.cleanFadeLength}f). Click to switch to full mosh.`
+                            : "Clean cut (snaps back to clean video). Click to strip I-frames and datamosh."
                           : "Mosh seam (I-frames stripped). Click to restore clean cut."
                       }
                       aria-label={
@@ -216,7 +224,11 @@ const TimelineTracks = memo(function TimelineTracks({
                           : `Toggle seam before ${item.media.name} to clean cut`
                       }
                     >
-                      {item.clip.keepKeys ? "CUT" : "MOSH"}
+                      {item.clip.keepKeys
+                        ? item.cleanFadeLength > 0
+                          ? "FADE"
+                          : "CUT"
+                        : "MOSH"}
                     </button>
                     {item.clip.effect !== "glide" &&
                       plan.clips[idx - 1]?.clip.effect !== "glide" && (
@@ -259,6 +271,29 @@ const TimelineTracks = memo(function TimelineTracks({
                   </div>
                 )}
 
+                {idx > 0 &&
+                  (item.cleanFadeLength > 0 ||
+                    (item.cleanResetOffset !== null &&
+                      item.cleanResetOffset > 0)) && (() => {
+                    const total = Math.max(1, item.outputFrames);
+                    const fadeStart =
+                      item.cleanFadeStartOffset ?? item.cleanResetOffset ?? 0;
+                    const fadeEnd =
+                      item.cleanResetOffset ??
+                      Math.min(total, fadeStart + item.cleanFadeLength);
+                    const moshPct = Math.min(100, (fadeStart / total) * 100);
+                    const fadeEndPct = Math.min(100, (fadeEnd / total) * 100);
+                    return (
+                      <div
+                        className="nle-clip-clear-bar"
+                        aria-hidden="true"
+                        style={{
+                          background: `linear-gradient(90deg, rgba(251, 191, 36, 0.85) 0%, rgba(251, 191, 36, 0.85) ${moshPct.toFixed(1)}%, rgba(45, 212, 191, 0.9) ${fadeEndPct.toFixed(1)}%, rgba(45, 212, 191, 0.9) 100%)`,
+                        }}
+                      />
+                    );
+                  })()}
+
                 <button
                   type="button"
                   className="nle-clip-body"
@@ -277,6 +312,21 @@ const TimelineTracks = memo(function TimelineTracks({
                         {item.clip.rate}x
                       </span>
                     )}
+                    {idx > 0 && item.cleanFadeLength > 0 && (
+                      <span className="nle-clip-badge is-clean">
+                        {item.cleanFadeStartOffset && item.cleanFadeStartOffset > 0
+                          ? `FADE @${item.cleanFadeStartOffset}f`
+                          : `FADE ${item.cleanFadeLength}f`}
+                      </span>
+                    )}
+                    {idx > 0 &&
+                      item.cleanFadeLength === 0 &&
+                      item.cleanResetOffset !== null &&
+                      item.cleanResetOffset > 0 && (
+                        <span className="nle-clip-badge is-clean">
+                          SNAP @{item.cleanResetOffset}f
+                        </span>
+                      )}
                     {item.clip.repeat > 1 && (
                       <span className="nle-clip-badge">
                         x{item.clip.repeat}
@@ -353,6 +403,7 @@ export const Timeline = ({
   selectedClipId,
   canSplit,
   canInsertBloom,
+  canClearGlitch,
   onSelectClip,
   onPlayheadChange,
   onUpdateClip,
@@ -362,6 +413,7 @@ export const Timeline = ({
   onDropMedia,
   onSplitAtPlayhead,
   onInsertBloomAtPlayhead,
+  onClearGlitchAtPlayhead,
   onInsertBloomCut,
   bloomSyncTime,
   onToggleBloomSyncTime,
@@ -561,6 +613,15 @@ export const Timeline = ({
           >
             <BloomIcon size={14} />
             <span>Bloom Here</span>
+          </button>
+          <button
+            type="button"
+            className="nle-btn nle-btn-xs"
+            disabled={!canClearGlitch}
+            onClick={onClearGlitchAtPlayhead}
+            title="Clear artifacting starting at the playhead with a smooth fade (C). Adjust fade or switch to hard snap in Inspector."
+          >
+            <span>Clear Here</span>
           </button>
           <button
             type="button"

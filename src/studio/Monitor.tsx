@@ -110,24 +110,76 @@ export const Monitor = ({
   const [sourceIn, setSourceIn] = useState(0);
   const [sourceOut, setSourceOut] = useState(60);
 
-  // Build O(1) DecodableStream for Program (strict monotonic index timestamps + rich console debug info)
+  // Build O(1) DecodableStream for Program (strict monotonic timestamps, clean preroll & fade overlays)
   const programStream = useMemo<DecodableStream>(() => {
     const packets = plan.packets;
     const clipById = new Map(plan.clips.map((cl) => [cl.clip.id, cl]));
+    const mediaById = new Map(plan.clips.map((cl) => [cl.media.id, cl.media]));
     const projectDesc = decoderConfig?.description;
     return {
       version: plan.version,
       length: packets.length,
       prevKeyIndex: plan.prevKeyIndex,
-      getChunk: (i: number) => {
+      getChunk: (i: number, timestampUs?: number) => {
         const ref = packets[i];
         if (!ref) return null;
         return new EncodedVideoChunk({
           type: ref.keptKeyframe ? "key" : "delta",
-          timestamp: i * 1000,
+          timestamp: timestampUs ?? i * 1000,
           duration: Math.max(1, Math.round(ref.outputDuration * 1_000_000)),
           data: ref.pkt.data,
         });
+      },
+      getEpochPreroll: (epochStartIdx: number) => {
+        const ref = packets[epochStartIdx];
+        if (!ref || !ref.cleanResetPreroll || ref.sourceFrame <= 0) return null;
+        const media = mediaById.get(ref.mediaId);
+        if (!media || media.pkts.length === 0) return null;
+        return {
+          mediaId: media.id,
+          prerollCount: ref.sourceFrame,
+          getPrerollChunk: (p: number, timestampUs: number) => {
+            const pkt = media.pkts[p];
+            if (!pkt) return null;
+            return new EncodedVideoChunk({
+              type: pkt.type,
+              timestamp: timestampUs,
+              duration: Math.max(1, Math.round(pkt.duration * 1_000_000)),
+              data: pkt.data,
+            });
+          },
+        };
+      },
+      getFadeOverlay: (i: number) => {
+        const ref = packets[i];
+        if (
+          !ref ||
+          ref.cleanFadeAlpha === undefined ||
+          ref.cleanFadeAlpha <= 0 ||
+          ref.cleanFadeAlpha >= 1
+        ) {
+          return null;
+        }
+        const media = mediaById.get(ref.mediaId);
+        const cfg = media?.decoderConfig ?? decoderConfig;
+        if (!media || media.pkts.length === 0 || !cfg) return null;
+        return {
+          alpha: ref.cleanFadeAlpha,
+          mediaId: media.id,
+          sourceFrame: ref.sourceFrame,
+          totalMediaFrames: media.pkts.length,
+          config: cfg,
+          getCleanChunk: (srcIdx: number, timestampUs: number) => {
+            const pkt = media.pkts[srcIdx];
+            if (!pkt) return null;
+            return new EncodedVideoChunk({
+              type: pkt.type,
+              timestamp: timestampUs,
+              duration: Math.max(1, Math.round(pkt.duration * 1_000_000)),
+              data: pkt.data,
+            });
+          },
+        };
       },
       getDebugInfo: (i: number) => {
         const ref = packets[i];

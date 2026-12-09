@@ -128,7 +128,29 @@ export const clampClipToMedia = (
   const duration = Math.max(1, Math.min(600, Math.round(clip.duration)));
   const repeat = Math.max(1, Math.min(50, Math.round(clip.repeat)));
   const rate = Math.max(0.05, Math.min(8, Number(clip.rate.toFixed(2))));
-  return { ...clip, from, to, duration, repeat, rate };
+  const moshDuration =
+    clip.moshDuration !== undefined
+      ? Math.max(0, Math.min(6000, Math.round(clip.moshDuration)))
+      : undefined;
+  const fadeOutFrames =
+    clip.fadeOutFrames !== undefined
+      ? Math.max(0, Math.min(300, Math.round(clip.fadeOutFrames)))
+      : undefined;
+  return {
+    ...clip,
+    from,
+    to,
+    duration,
+    repeat,
+    rate,
+    ...(moshDuration !== undefined ? { moshDuration } : {}),
+    ...(fadeOutFrames !== undefined ? { fadeOutFrames } : {}),
+  };
+};
+
+const smoothstep = (t: number): number => {
+  const c = Math.max(0, Math.min(1, t));
+  return c * c * (3 - 2 * c);
 };
 
 export const buildSequencePlan = (
@@ -146,6 +168,7 @@ export const buildSequencePlan = (
   let currentFrame = 0;
   let nextTimestamp = 0;
   let primaryFps = 30;
+  let requiresBake = false;
 
   for (let clipIdx = 0; clipIdx < clips.length; clipIdx++) {
     const rawClip = clips[clipIdx];
@@ -170,6 +193,50 @@ export const buildSequencePlan = (
     const defaultDur = 1 / Math.max(1, media.fps);
     const rate = clip.effect === "stretch" ? clip.rate : 1;
     const isBloom = clip.effect === "glide";
+
+    // Precompute how many frames this clip will emit when not stripping keyframes at clean boundaries
+    const rawTotalFrames = repeatCount * indices.length;
+    const requestedFade = Math.max(0, Math.round(clip.fadeOutFrames ?? 0));
+    const requestedMoshLimit = Math.max(0, Math.round(clip.moshDuration ?? 0));
+
+    // Determine glitch-clear / fade schedule (applies to clips after the first clip)
+    let cleanFadeStartOffset: number | null = null;
+    let cleanFadeLength = 0;
+    let cleanResetOffset: number | null = null;
+
+    if (!isVeryFirstOutputClip && rawTotalFrames > 0) {
+      if (clip.keepKeys) {
+        // Clean Cut: optionally fade smoothly from previous mosh into clean video
+        if (requestedFade > 0 && rawTotalFrames >= 2) {
+          cleanFadeStartOffset = 0;
+          cleanFadeLength = Math.min(requestedFade, rawTotalFrames - 1);
+          cleanResetOffset = cleanFadeLength;
+        } else {
+          cleanResetOffset = 0;
+        }
+      } else if (requestedMoshLimit > 0) {
+        // Count emitted delta frames before mosh limit to avoid overshooting clip length
+        let estimatedEmitted = 0;
+        for (let r = 0; r < repeatCount; r++) {
+          for (let j = 0; j < indices.length; j++) {
+            const sf = Math.max(0, Math.min(indices[j], maxPktIdx));
+            if (media.pkts[sf]?.type === "delta" || estimatedEmitted >= requestedMoshLimit) {
+              estimatedEmitted++;
+            }
+          }
+        }
+        if (requestedMoshLimit < estimatedEmitted) {
+          const remaining = estimatedEmitted - requestedMoshLimit;
+          if (requestedFade > 0 && remaining >= 2) {
+            cleanFadeStartOffset = requestedMoshLimit;
+            cleanFadeLength = Math.min(requestedFade, remaining - 1);
+            cleanResetOffset = requestedMoshLimit + cleanFadeLength;
+          } else {
+            cleanResetOffset = requestedMoshLimit;
+          }
+        }
+      }
+    }
 
     for (let r = 0; r < repeatCount; r++) {
       // First emitted packet of the entire sequence must start on a keyframe
@@ -210,15 +277,57 @@ export const buildSequencePlan = (
         const rawIdx = indices[j];
         const sourceFrame =
           rawIdx < 0 ? 0 : rawIdx > maxPktIdx ? maxPktIdx : rawIdx;
-        const pkt = media.pkts[sourceFrame];
-        if (!pkt) continue;
+        const origPkt = media.pkts[sourceFrame];
+        if (!origPkt) continue;
 
         const isSequenceStart = compiled.length === 0;
-        const keep = isSequenceStart || pkt.type === "delta" || clip.keepKeys;
+        const offsetInClip = currentFrame - clipStartFrame;
 
-        if (!keep) {
-          strippedKeyframeOffsets.push(currentFrame - clipStartFrame);
-          continue;
+        const inFadeZone =
+          cleanFadeStartOffset !== null &&
+          cleanFadeLength > 0 &&
+          offsetInClip >= cleanFadeStartOffset &&
+          offsetInClip < cleanFadeStartOffset + cleanFadeLength;
+        const isCleanResetFrame =
+          cleanResetOffset !== null && offsetInClip === cleanResetOffset;
+        const isAfterCleanReset =
+          cleanResetOffset !== null && offsetInClip > cleanResetOffset;
+
+        let pkt = origPkt;
+        let keptKeyframe = false;
+        let cleanResetPreroll = false;
+        let cleanFadeAlpha: number | undefined;
+
+        if (isSequenceStart) {
+          keptKeyframe = origPkt.type === "key";
+        } else if (inFadeZone) {
+          // Keep moshed layer running underneath (avoid flashing a hard I-frame on fade frame 0)
+          if (origPkt.type === "key") {
+            const deltaIdx = findNearestDeltaFrame(media.pkts, sourceFrame);
+            pkt = media.pkts[deltaIdx] ?? origPkt;
+          }
+          const fadeStep = offsetInClip - cleanFadeStartOffset!;
+          cleanFadeAlpha = smoothstep((fadeStep + 1) / (cleanFadeLength + 1));
+          requiresBake = true;
+        } else if (isCleanResetFrame) {
+          if (origPkt.type === "key") {
+            keptKeyframe = true;
+          } else {
+            // Mid-clip clean reset at a delta frame: preroll media.pkts[0..sourceFrame-1] silently
+            cleanResetPreroll = true;
+            requiresBake = true;
+          }
+        } else if (isAfterCleanReset) {
+          // Already inside the clean epoch: keep any natural keyframes too
+          keptKeyframe = origPkt.type === "key";
+        } else {
+          // Pure mosh zone
+          const keep = origPkt.type === "delta" || clip.keepKeys;
+          if (!keep) {
+            strippedKeyframeOffsets.push(offsetInClip);
+            continue;
+          }
+          keptKeyframe = origPkt.type === "key";
         }
 
         const baseDur = pkt.duration > 0 ? pkt.duration : defaultDur;
@@ -226,9 +335,8 @@ export const buildSequencePlan = (
         const timestamp = nextTimestamp;
         nextTimestamp += duration;
 
-        const keptKeyframe = pkt.type === "key";
-        if (keptKeyframe) {
-          keptKeyframeOffsets.push(currentFrame - clipStartFrame);
+        if (keptKeyframe || cleanResetPreroll) {
+          keptKeyframeOffsets.push(offsetInClip);
         }
 
         compiled.push({
@@ -241,6 +349,8 @@ export const buildSequencePlan = (
           outputDuration: duration,
           keptKeyframe,
           isBloomRepeat: isBloom,
+          ...(cleanResetPreroll ? { cleanResetPreroll: true } : {}),
+          ...(cleanFadeAlpha !== undefined ? { cleanFadeAlpha } : {}),
         });
 
         currentFrame++;
@@ -262,14 +372,19 @@ export const buildSequencePlan = (
       strippedKeyframeOffsets,
       autoPrependedKeyframe,
       bloomIsKeyframe,
+      cleanFadeStartOffset,
+      cleanFadeLength,
+      cleanResetOffset,
     });
   }
 
-  // Precompute O(1) nearest preceding active I-frame table for instant WebCodecs seeking
+  // Precompute O(1) nearest preceding decodable epoch start (real I-frame OR mid-clip clean reset)
   const prevKeyIndex = new Int32Array(compiled.length);
   let lastKey = 0;
   for (let i = 0; i < compiled.length; i++) {
-    if (compiled[i].keptKeyframe) lastKey = i;
+    if (compiled[i].keptKeyframe || compiled[i].cleanResetPreroll) {
+      lastKey = i;
+    }
     prevKeyIndex[i] = lastKey;
   }
 
@@ -281,6 +396,7 @@ export const buildSequencePlan = (
     totalFrames: currentFrame,
     totalDurationSec: nextTimestamp,
     fps: primaryFps,
+    requiresBake,
   };
 };
 

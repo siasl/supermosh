@@ -11,12 +11,35 @@ export type PacketDebugInfo = {
   configMatchesProject?: boolean;
 };
 
+export type EpochPreroll = {
+  mediaId: string;
+  prerollCount: number;
+  getPrerollChunk: (
+    prerollIdx: number,
+    timestampUs: number,
+  ) => EncodedVideoChunk | null;
+};
+
+export type FadeOverlay = {
+  alpha: number;
+  mediaId: string;
+  sourceFrame: number;
+  totalMediaFrames: number;
+  getCleanChunk: (
+    srcIdx: number,
+    timestampUs: number,
+  ) => EncodedVideoChunk | null;
+  config: VideoDecoderConfig;
+};
+
 export type DecodableStream = {
   version: number;
   length: number;
   prevKeyIndex: Int32Array;
-  getChunk: (index: number) => EncodedVideoChunk | null;
+  getChunk: (index: number, timestampUs?: number) => EncodedVideoChunk | null;
   getDebugInfo?: (index: number) => PacketDebugInfo | null;
+  getEpochPreroll?: (epochStartIdx: number) => EpochPreroll | null;
+  getFadeOverlay?: (index: number) => FadeOverlay | null;
 };
 
 const MAX_CACHE_BYTES = 120 * 1024 * 1024;
@@ -103,9 +126,290 @@ const sanitizeDecoderConfig = (
 };
 
 /**
+ * Companion clean-stream decoder used ONLY during smooth glitch fade-out windows.
+ * Decodes un-moshed frames from a media's own I-frame with 3-frame playback lookahead
+ * and an LRU ImageBitmap cache so playback fades run at 60fps with zero flushes.
+ */
+class CleanFrameProvider {
+  private decoder: VideoDecoder | null = null;
+  private accelMode: HardwareAcceleration = "prefer-hardware";
+  private activeMediaId = "";
+  private activeConfig: VideoDecoderConfig | null = null;
+  private lastFedSrc = -1;
+  private keyRequired = true;
+  private tsSeq = 0;
+  private tsToSrc = new Map<number, number>();
+  private fedSrcQueue: number[] = [];
+  private cache = new Map<string, ImageBitmap>();
+  private waiters = new Map<string, ((bmp: ImageBitmap | null) => void)[]>();
+  private disposed = false;
+
+  public peekCached(mediaId: string, sourceFrame: number): ImageBitmap | null {
+    const key = `${mediaId}:${sourceFrame}`;
+    const hit = this.cache.get(key) ?? null;
+    if (hit) {
+      this.cache.delete(key);
+      this.cache.set(key, hit);
+    }
+    return hit;
+  }
+
+  private resolveWaiters(key: string, bmp: ImageBitmap | null) {
+    const list = this.waiters.get(key);
+    if (!list) return;
+    this.waiters.delete(key);
+    for (const fn of list) fn(bmp);
+  }
+
+  private resolveAllWaiters(bmp: ImageBitmap | null) {
+    for (const [key, list] of this.waiters) {
+      for (const fn of list) fn(bmp);
+      this.waiters.delete(key);
+    }
+  }
+
+  private resetDecoder(config: VideoDecoderConfig, mediaId: string) {
+    if (this.decoder) {
+      try {
+        if (this.decoder.state !== "closed") this.decoder.close();
+      } catch {
+        // ignore
+      }
+      this.decoder = null;
+    }
+    this.tsToSrc.clear();
+    this.fedSrcQueue.length = 0;
+    this.lastFedSrc = -1;
+    this.keyRequired = true;
+    this.tsSeq = 0;
+    this.activeMediaId = mediaId;
+    this.activeConfig = config;
+
+    const capturedMediaId = mediaId;
+    this.decoder = new VideoDecoder({
+      output: (frame) => {
+        let srcIdx: number | undefined;
+        if (this.tsToSrc.has(frame.timestamp)) {
+          srcIdx = this.tsToSrc.get(frame.timestamp);
+          this.tsToSrc.delete(frame.timestamp);
+        }
+        const queued = this.fedSrcQueue.shift();
+        const resolvedSrc = srcIdx ?? queued ?? -1;
+
+        if (this.disposed || resolvedSrc < 0 || typeof createImageBitmap !== "function") {
+          frame.close();
+          return;
+        }
+
+        const key = `${capturedMediaId}:${resolvedSrc}`;
+        // Only materialize bitmaps that are awaited or near the active playback window
+        const needsBitmap =
+          this.waiters.has(key) ||
+          this.lastFedSrc - resolvedSrc <= 8;
+
+        if (!needsBitmap) {
+          frame.close();
+          return;
+        }
+
+        createImageBitmap(frame)
+          .then((bmp) => {
+            frame.close();
+            if (this.disposed) {
+              bmp.close();
+              return;
+            }
+            const prev = this.cache.get(key);
+            if (prev) {
+              prev.close();
+              this.cache.delete(key);
+            }
+            this.cache.set(key, bmp);
+            while (this.cache.size > 36) {
+              const oldest = this.cache.keys().next().value;
+              if (oldest === undefined) break;
+              this.cache.get(oldest)?.close();
+              this.cache.delete(oldest);
+            }
+            this.resolveWaiters(key, bmp);
+          })
+          .catch(() => {
+            frame.close();
+            this.resolveWaiters(key, null);
+          });
+      },
+      error: () => {
+        this.tsToSrc.clear();
+        this.fedSrcQueue.length = 0;
+        this.lastFedSrc = -1;
+        this.keyRequired = true;
+        if (this.accelMode === "prefer-hardware") {
+          this.accelMode = "prefer-software";
+        } else if (this.accelMode === "prefer-software") {
+          this.accelMode = "no-preference";
+        }
+        this.resolveAllWaiters(null);
+      },
+    });
+
+    const tiers: HardwareAcceleration[] =
+      this.accelMode === "prefer-hardware"
+        ? ["prefer-hardware", "prefer-software", "no-preference"]
+        : this.accelMode === "prefer-software"
+          ? ["prefer-software", "no-preference"]
+          : ["no-preference"];
+
+    for (const mode of tiers) {
+      try {
+        this.decoder.configure(sanitizeDecoderConfig(config, mode));
+        this.accelMode = mode;
+        return;
+      } catch {
+        // try next tier
+      }
+    }
+  }
+
+  private feedRange(overlay: FadeOverlay, fromSrc: number, toSrc: number) {
+    if (!this.decoder || this.decoder.state !== "configured") return;
+    for (let s = fromSrc; s <= toSrc; s++) {
+      const ts = ++this.tsSeq * 1000;
+      const chunk = overlay.getCleanChunk(s, ts);
+      if (!chunk) continue;
+      if (this.keyRequired && chunk.type !== "key") return;
+      this.fedSrcQueue.push(s);
+      this.tsToSrc.set(chunk.timestamp, s);
+      if (this.tsToSrc.size > 512) {
+        const oldest = this.tsToSrc.keys().next().value;
+        if (oldest !== undefined) this.tsToSrc.delete(oldest);
+      }
+      this.lastFedSrc = s;
+      try {
+        this.decoder.decode(chunk);
+        if (chunk.type === "key") this.keyRequired = false;
+      } catch {
+        this.keyRequired = true;
+        this.lastFedSrc = -1;
+        return;
+      }
+    }
+  }
+
+  public prefetch(overlay: FadeOverlay) {
+    if (this.disposed) return;
+    if (
+      this.activeMediaId !== overlay.mediaId ||
+      this.activeConfig !== overlay.config ||
+      !this.decoder ||
+      this.decoder.state !== "configured" ||
+      this.keyRequired
+    ) {
+      return;
+    }
+    const lookaheadEnd = Math.min(
+      overlay.totalMediaFrames - 1,
+      overlay.sourceFrame + 4,
+    );
+    if (lookaheadEnd > this.lastFedSrc) {
+      this.feedRange(overlay, this.lastFedSrc + 1, lookaheadEnd);
+    }
+  }
+
+  public async getCleanBitmap(
+    overlay: FadeOverlay,
+    playbackMode: boolean,
+  ): Promise<ImageBitmap | null> {
+    if (this.disposed || typeof createImageBitmap !== "function") return null;
+    const cached = this.peekCached(overlay.mediaId, overlay.sourceFrame);
+    if (cached) {
+      if (playbackMode) this.prefetch(overlay);
+      return cached;
+    }
+
+    const canContinue =
+      this.activeMediaId === overlay.mediaId &&
+      this.activeConfig === overlay.config &&
+      this.decoder !== null &&
+      this.decoder.state === "configured" &&
+      !this.keyRequired &&
+      overlay.sourceFrame > this.lastFedSrc;
+
+    if (!canContinue) {
+      this.resetDecoder(overlay.config, overlay.mediaId);
+    }
+
+    if (!this.decoder || this.decoder.state !== "configured") return null;
+
+    const key = `${overlay.mediaId}:${overlay.sourceFrame}`;
+    const waitPromise = new Promise<ImageBitmap | null>((resolve) => {
+      const list = this.waiters.get(key) ?? [];
+      list.push(resolve);
+      this.waiters.set(key, list);
+    });
+
+    const startSrc = canContinue ? this.lastFedSrc + 1 : 0;
+    const feedEnd = playbackMode
+      ? Math.min(overlay.totalMediaFrames - 1, overlay.sourceFrame + 4)
+      : overlay.sourceFrame;
+
+    if (feedEnd >= startSrc) {
+      this.feedRange(overlay, startSrc, feedEnd);
+    }
+
+    // Wait briefly for target bitmap
+    const firstResult = await Promise.race([
+      waitPromise,
+      new Promise<"timeout">((r) => setTimeout(() => r("timeout"), playbackMode ? 24 : 20)),
+    ]);
+
+    if (firstResult !== "timeout") {
+      return firstResult;
+    }
+
+    // Flush if scrub mode OR at the very tail of the media where lookahead cannot push out VideoToolbox
+    const nearTail = overlay.sourceFrame >= overlay.totalMediaFrames - 4;
+    if (
+      (!playbackMode || nearTail) &&
+      this.decoder &&
+      this.decoder.state === "configured"
+    ) {
+      this.keyRequired = true;
+      try {
+        await this.decoder.flush();
+      } catch {
+        // ignore
+      }
+      return this.peekCached(overlay.mediaId, overlay.sourceFrame);
+    }
+
+    return this.peekCached(overlay.mediaId, overlay.sourceFrame);
+  }
+
+  public dispose() {
+    this.disposed = true;
+    this.resolveAllWaiters(null);
+    this.tsToSrc.clear();
+    this.fedSrcQueue.length = 0;
+    for (const bmp of this.cache.values()) {
+      bmp.close();
+    }
+    this.cache.clear();
+    if (this.decoder) {
+      try {
+        if (this.decoder.state !== "closed") this.decoder.close();
+      } catch {
+        // ignore
+      }
+      this.decoder = null;
+    }
+  }
+}
+
+/**
  * Real-time WebCodecs canvas decoder with LRU frame cache & tolerant software fallback.
  * - Enforces W3C WebCodecs [[key chunk required]] after configure() and flush().
  * - Tolerates macOS VideoToolbox 1-3 frame pipeline latency during playback.
+ * - Supports mid-clip clean-reset epochs (silent preroll) and smooth glitch fade-out blending.
  * - Logs full packet/NAL/seam diagnostics to console on any decode error.
  * - Automatically falls back to Chrome's tolerant FFmpeg software decoder ("prefer-software")
  *   when strict hardware VideoToolbox rejects a moshed seam or frame_num gap.
@@ -125,6 +429,10 @@ export class LiveMoshDecoder {
   private minDrawIdx = 0;
   private isPlaybackMode = false;
   private playbackFrameCounter = 0;
+  private tsSeq = 0;
+
+  private cleanProvider: CleanFrameProvider | null = null;
+  private pendingFadeMap = new Map<number, { bmp: ImageBitmap; alpha: number }>();
 
   private recentFed: PacketDebugInfo[] = [];
   private poisonIndices = new Set<number>();
@@ -214,20 +522,25 @@ export class LiveMoshDecoder {
     this.frameCache.clear();
   }
 
-  private storeCachedFrame(idx: number, frame: VideoFrame) {
+  private storeCachedFrame(idx: number, source: VideoFrame | HTMLCanvasElement) {
     if (this.disposed || typeof createImageBitmap !== "function") return;
-    const w = frame.displayWidth || this.canvas.width || 640;
-    const h = frame.displayHeight || this.canvas.height || 360;
+    const isFrame = "displayWidth" in source;
+    const w = isFrame
+      ? source.displayWidth || this.canvas.width || 640
+      : source.width || 640;
+    const h = isFrame
+      ? source.displayHeight || this.canvas.height || 360
+      : source.height || 360;
     this.maxCachedFrames = Math.max(
       12,
       Math.min(MAX_CACHE_FRAMES, Math.floor(MAX_CACHE_BYTES / (w * h * 4))),
     );
 
     const versionSnapshot = this.streamVersion;
-    const clone = frame.clone();
-    createImageBitmap(clone)
+    const clone = isFrame ? source.clone() : null;
+    createImageBitmap(clone ?? (source as HTMLCanvasElement))
       .then((bmp) => {
-        clone.close();
+        clone?.close();
         if (this.disposed || this.streamVersion !== versionSnapshot) {
           bmp.close();
           return;
@@ -246,7 +559,7 @@ export class LiveMoshDecoder {
         }
       })
       .catch(() => {
-        clone.close();
+        clone?.close();
       });
   }
 
@@ -279,6 +592,7 @@ export class LiveMoshDecoder {
       this.tsToIdx.clear();
       this.recentFed.length = 0;
       this.lastFedIdx = -1;
+      this.tsSeq = 0;
       this.keyRequired = true;
     }
 
@@ -294,6 +608,12 @@ export class LiveMoshDecoder {
           const queued = this.fedQueue.shift();
           const resolvedIdx = idx ?? queued ?? this.drawTargetIdx;
 
+          // Silent preroll frames (used for mid-clip clean resets) are never drawn or cached
+          if (resolvedIdx < 0) {
+            frame.close();
+            return;
+          }
+
           const shouldDraw = this.isPlaybackMode
             ? resolvedIdx >= this.minDrawIdx
             : resolvedIdx === this.drawTargetIdx;
@@ -308,6 +628,7 @@ export class LiveMoshDecoder {
               this.canvas.width = frame.displayWidth;
               this.canvas.height = frame.displayHeight;
             }
+            this.ctx.globalAlpha = 1;
             this.ctx.drawImage(
               frame,
               0,
@@ -315,15 +636,45 @@ export class LiveMoshDecoder {
               this.canvas.width,
               this.canvas.height,
             );
+
+            // Composite smooth glitch fade-out overlay when active on this frame
+            const fadeEntry = this.pendingFadeMap.get(resolvedIdx);
+            let compositedFade = false;
+            if (fadeEntry) {
+              this.pendingFadeMap.delete(resolvedIdx);
+              try {
+                if (fadeEntry.bmp.width > 0 && fadeEntry.bmp.height > 0) {
+                  this.ctx.globalAlpha = fadeEntry.alpha;
+                  this.ctx.drawImage(
+                    fadeEntry.bmp,
+                    0,
+                    0,
+                    this.canvas.width,
+                    this.canvas.height,
+                  );
+                  this.ctx.globalAlpha = 1;
+                  compositedFade = true;
+                }
+              } catch {
+                this.ctx.globalAlpha = 1;
+              }
+            }
+
             this.lastDrawnIdx = resolvedIdx;
             if (this.isPlaybackMode) {
               this.minDrawIdx = Math.max(this.minDrawIdx, resolvedIdx + 1);
               this.playbackFrameCounter++;
               if (this.playbackFrameCounter % 4 === 0) {
-                this.storeCachedFrame(resolvedIdx, frame);
+                this.storeCachedFrame(
+                  resolvedIdx,
+                  compositedFade ? this.canvas : frame,
+                );
               }
             } else {
-              this.storeCachedFrame(resolvedIdx, frame);
+              this.storeCachedFrame(
+                resolvedIdx,
+                compositedFade ? this.canvas : frame,
+              );
             }
           }
           frame.close();
@@ -471,6 +822,41 @@ export class LiveMoshDecoder {
     }
   }
 
+  private feedPreroll(preroll: EpochPreroll): boolean {
+    if (
+      this.disposed ||
+      !this.decoder ||
+      this.decoder.state !== "configured"
+    ) {
+      return false;
+    }
+    for (let p = 0; p < preroll.prerollCount; p++) {
+      const ts = ++this.tsSeq * 1000;
+      const chunk = preroll.getPrerollChunk(p, ts);
+      if (!chunk) continue;
+      if (this.keyRequired && chunk.type !== "key") {
+        return false;
+      }
+      try {
+        this.fedQueue.push(-1);
+        this.tsToIdx.set(chunk.timestamp, -1);
+        if (this.tsToIdx.size > 2048) {
+          const oldest = this.tsToIdx.keys().next().value;
+          if (oldest !== undefined) this.tsToIdx.delete(oldest);
+        }
+        this.decoder.decode(chunk);
+        if (chunk.type === "key") {
+          this.keyRequired = false;
+        }
+      } catch {
+        this.keyRequired = true;
+        this.lastFedIdx = -1;
+        return false;
+      }
+    }
+    return true;
+  }
+
   private feedIndex(stream: DecodableStream, index: number): boolean {
     if (
       this.disposed ||
@@ -483,7 +869,8 @@ export class LiveMoshDecoder {
       this.lastFedIdx = index;
       return true;
     }
-    const chunk = stream.getChunk(index);
+    const ts = ++this.tsSeq * 1000;
+    const chunk = stream.getChunk(index, ts);
     if (!chunk) return true;
     if (this.keyRequired && chunk.type !== "key") {
       return false;
@@ -501,7 +888,7 @@ export class LiveMoshDecoder {
       }
       this.fedQueue.push(index);
       this.tsToIdx.set(chunk.timestamp, index);
-      if (this.tsToIdx.size > 512) {
+      if (this.tsToIdx.size > 2048) {
         const oldest = this.tsToIdx.keys().next().value;
         if (oldest !== undefined) this.tsToIdx.delete(oldest);
       }
@@ -565,20 +952,40 @@ export class LiveMoshDecoder {
           : 0;
 
       if (clamped > this.lastFedIdx && this.lastFedIdx >= keyIdx) {
-        this.isPlaybackMode = true;
-        this.drawTargetIdx = clamped;
+        // Check if any frame in [lastFedIdx+1 .. clamped] needs a fade overlay that isn't cached yet
         const startIdx = this.lastFedIdx + 1;
-        if (this.minDrawIdx > startIdx) {
-          this.minDrawIdx = startIdx;
-        }
-        let allFed = true;
+        let fadeReady = true;
         for (let i = startIdx; i <= clamped; i++) {
-          if (!this.feedIndex(stream, i)) {
-            allFed = false;
-            break;
+          const fade = stream.getFadeOverlay?.(i);
+          if (fade) {
+            const hit = this.cleanProvider?.peekCached(
+              fade.mediaId,
+              fade.sourceFrame,
+            );
+            if (!hit) {
+              fadeReady = false;
+              break;
+            }
+            this.pendingFadeMap.set(i, { bmp: hit, alpha: fade.alpha });
+            this.cleanProvider?.prefetch(fade);
           }
         }
-        if (allFed) return;
+
+        if (fadeReady) {
+          this.isPlaybackMode = true;
+          this.drawTargetIdx = clamped;
+          if (this.minDrawIdx > startIdx) {
+            this.minDrawIdx = startIdx;
+          }
+          let allFed = true;
+          for (let i = startIdx; i <= clamped; i++) {
+            if (!this.feedIndex(stream, i)) {
+              allFed = false;
+              break;
+            }
+          }
+          if (allFed) return;
+        }
       }
     }
 
@@ -601,6 +1008,7 @@ export class LiveMoshDecoder {
     try {
       if (this.streamVersion !== stream.version || this.decoderConfig !== config) {
         this.clearFrameCache();
+        this.pendingFadeMap.clear();
         this.poisonIndices.clear();
         this.loggedErrors.clear();
       }
@@ -636,18 +1044,46 @@ export class LiveMoshDecoder {
         this.lastFedIdx >= keyIdx;
 
       let startIdx: number;
+      let needsEpochPreroll = false;
       if (canContinue) {
         startIdx = this.lastFedIdx + 1;
       } else {
         this.ensureDecoder(config, true);
         this.streamVersion = stream.version;
         startIdx = keyIdx;
+        needsEpochPreroll = true;
       }
 
       if (!this.decoder || this.decoder.state !== "configured") {
         this.ensureDecoder(config, true);
         this.streamVersion = stream.version;
         startIdx = keyIdx;
+        needsEpochPreroll = true;
+      }
+
+      // Prepare clean fade-out overlay bitmaps BEFORE feeding the moshed frame(s)
+      const fadeStart = playbackMode ? startIdx : targetIdx;
+      for (let i = fadeStart; i <= targetIdx; i++) {
+        const fade = stream.getFadeOverlay?.(i);
+        if (fade) {
+          if (!this.cleanProvider) {
+            this.cleanProvider = new CleanFrameProvider();
+          }
+          const bmp = await this.cleanProvider.getCleanBitmap(fade, playbackMode);
+          if (bmp && !this.disposed) {
+            this.pendingFadeMap.set(i, { bmp, alpha: fade.alpha });
+          }
+        }
+      }
+
+      // If starting a mid-clip clean-reset epoch (sourceFrame > 0), decode silent preroll first
+      if (needsEpochPreroll) {
+        const preroll = stream.getEpochPreroll?.(keyIdx);
+        if (preroll && preroll.prerollCount > 0) {
+          if (!this.feedPreroll(preroll)) {
+            return;
+          }
+        }
       }
 
       this.isPlaybackMode = playbackMode;
@@ -727,8 +1163,11 @@ export class LiveMoshDecoder {
     this.targetResolve?.();
     this.targetResolve = null;
     this.tsToIdx.clear();
+    this.pendingFadeMap.clear();
     this.recentFed.length = 0;
     this.clearFrameCache();
+    this.cleanProvider?.dispose();
+    this.cleanProvider = null;
     if (this.decoder) {
       try {
         if (this.decoder.state !== "closed") this.decoder.close();

@@ -14,6 +14,7 @@ const SHORTCUTS: { keys: string; action: string }[] = [
   { keys: "Home / End", action: "Jump to start or end of sequence" },
   { keys: "S", action: "Split selected clip at playhead" },
   { keys: "B", action: "Insert 60-frame bloom at current delta frame" },
+  { keys: "C", action: "Clear artifacting starting at playhead" },
   { keys: "Backspace / Delete", action: "Delete selected clip" },
   { keys: "Cmd/Ctrl + Z", action: "Undo timeline edit" },
   { keys: "Cmd/Ctrl + Shift + Z", action: "Redo timeline edit" },

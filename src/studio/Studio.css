@@ -363,6 +363,23 @@ body:has(.nle-shell) {
   color: var(--nle-accent-text);
 }
 
+.nle-seg-btn.is-active.is-clean {
+  background: rgba(45, 212, 191, 0.14);
+  border-color: rgba(45, 212, 191, 0.65);
+  color: #5eead4;
+}
+
+.nle-subpanel {
+  margin-top: 4px;
+  padding: 10px;
+  border-radius: 5px;
+  border: 1px solid var(--nle-hairline);
+  background: rgba(17, 18, 20, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 /* ---------- Workspace Grid (Desktop >= 1120px) ---------- */
 
 .nle-workspace {
@@ -1196,6 +1213,23 @@ body:has(.nle-shell) {
   color: #bfdbfe;
 }
 
+.nle-clip-badge.is-clean {
+  border-color: rgba(45, 212, 191, 0.7);
+  color: #5eead4;
+}
+
+.nle-clip-clear-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 4px;
+  z-index: 3;
+  border-bottom-left-radius: 3px;
+  border-bottom-right-radius: 3px;
+  pointer-events: none;
+}
+
 .nle-clip-frames {
   color: var(--nle-text-sec);
 }
@@ -1270,6 +1304,12 @@ body:has(.nle-shell) {
   background: #2f3540;
   color: var(--nle-text);
   border-color: var(--nle-border);
+}
+
+.nle-seam-toggle.is-fade {
+  background: #133834;
+  color: #5eead4;
+  border-color: rgba(45, 212, 191, 0.65);
 }
 
 .nle-seam-bloom {

@@ -43,6 +43,24 @@ type RemuxRequest = {
   decoderConfig: VideoDecoderConfig;
 };
 
+type BakeCleanMediaSlab = {
+  packed: PacketSlab;
+  decoderConfig: VideoDecoderConfig;
+};
+
+type BakeEpochPreroll = {
+  outputFrame: number;
+  mediaIndex: number;
+  prerollCount: number;
+};
+
+type BakeFadeOverlay = {
+  outputFrame: number;
+  mediaIndex: number;
+  sourceFrame: number;
+  alpha: number;
+};
+
 type BakeRequest = {
   type: "bake";
   jobId: string;
@@ -51,6 +69,9 @@ type BakeRequest = {
   width: number;
   height: number;
   codec: VideoCodec;
+  cleanMediaSlabs?: BakeCleanMediaSlab[];
+  epochPrerolls?: BakeEpochPreroll[];
+  fadeOverlays?: BakeFadeOverlay[];
 };
 
 type ProbeRequest = {
@@ -865,6 +886,207 @@ const pickBakeEncodeOptions = async (
   return { hardwareAcceleration: "no-preference" };
 };
 
+type UnpackedCleanMedia = {
+  packets: ReturnType<typeof unpackSlabToPackets>;
+  decoderConfig: VideoDecoderConfig;
+};
+
+/**
+ * Sequential clean-frame decoder used inside Bake worker ONLY when smooth glitch fade-outs are active.
+ */
+class WorkerCleanDecoder {
+  private cleanMedias: UnpackedCleanMedia[];
+  private decoderAccel: HardwareAcceleration;
+  private decoder: VideoDecoder | null = null;
+  private activeMediaIdx = -1;
+  private lastFedSrc = -1;
+  private keyRequired = true;
+  private tsSeq = 0;
+  private tsToSrc = new Map<number, number>();
+  private fedSrcQueue: number[] = [];
+  private decodedFrames = new Map<number, VideoFrame>();
+  private frameNotify: (() => void) | null = null;
+  private decodeError: Error | null = null;
+
+  constructor(
+    cleanMedias: UnpackedCleanMedia[],
+    decoderAccel: HardwareAcceleration,
+  ) {
+    this.cleanMedias = cleanMedias;
+    this.decoderAccel = decoderAccel;
+  }
+
+  private notify() {
+    const fn = this.frameNotify;
+    this.frameNotify = null;
+    if (fn) fn();
+  }
+
+  private closeBuffer() {
+    for (const f of this.decodedFrames.values()) {
+      try {
+        f.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.decodedFrames.clear();
+  }
+
+  private reset(mediaIndex: number) {
+    if (this.decoder) {
+      try {
+        if (this.decoder.state !== "closed") this.decoder.close();
+      } catch {
+        // ignore
+      }
+      this.decoder = null;
+    }
+    this.closeBuffer();
+    this.tsToSrc.clear();
+    this.fedSrcQueue.length = 0;
+    this.lastFedSrc = -1;
+    this.keyRequired = true;
+    this.tsSeq = 0;
+    this.decodeError = null;
+    this.activeMediaIdx = mediaIndex;
+
+    const media = this.cleanMedias[mediaIndex];
+    if (!media) return;
+
+    this.decoder = new VideoDecoder({
+      output: (frame) => {
+        let src: number | undefined;
+        if (this.tsToSrc.has(frame.timestamp)) {
+          src = this.tsToSrc.get(frame.timestamp);
+          this.tsToSrc.delete(frame.timestamp);
+        }
+        const queued = this.fedSrcQueue.shift();
+        const resolved = src ?? queued ?? -1;
+        if (resolved < 0 || this.decodeError) {
+          frame.close();
+          return;
+        }
+        const prev = this.decodedFrames.get(resolved);
+        if (prev) prev.close();
+        this.decodedFrames.set(resolved, frame);
+        this.notify();
+      },
+      error: (err) => {
+        this.decodeError = err instanceof Error ? err : new Error(String(err));
+        this.notify();
+      },
+    });
+
+    this.decoder.configure(
+      buildCleanDecoderConfig(media.decoderConfig, this.decoderAccel),
+    );
+  }
+
+  public async decodeCleanFrame(
+    mediaIndex: number,
+    sourceFrame: number,
+  ): Promise<VideoFrame | null> {
+    const media = this.cleanMedias[mediaIndex];
+    if (!media || media.packets.length === 0) return null;
+    const targetSrc = Math.max(0, Math.min(media.packets.length - 1, sourceFrame));
+
+    // Discard buffered frames older than targetSrc to bound GPU memory
+    if (this.activeMediaIdx === mediaIndex) {
+      for (const [k, f] of this.decodedFrames) {
+        if (k < targetSrc) {
+          f.close();
+          this.decodedFrames.delete(k);
+        }
+      }
+      const existing = this.decodedFrames.get(targetSrc);
+      if (existing) {
+        this.decodedFrames.delete(targetSrc);
+        return existing;
+      }
+    }
+
+    const canContinue =
+      this.activeMediaIdx === mediaIndex &&
+      this.decoder !== null &&
+      this.decoder.state === "configured" &&
+      !this.keyRequired &&
+      !this.decodeError &&
+      targetSrc > this.lastFedSrc;
+
+    if (!canContinue) {
+      this.reset(mediaIndex);
+    }
+
+    if (!this.decoder || this.decoder.state !== "configured") return null;
+
+    const startSrc = canContinue ? this.lastFedSrc + 1 : 0;
+    const feedEnd = Math.min(media.packets.length - 1, targetSrc + 4);
+
+    for (let s = startSrc; s <= feedEnd; s++) {
+      const pkt = media.packets[s];
+      if (!pkt) continue;
+      if (this.keyRequired && pkt.type !== "key") break;
+      const ts = ++this.tsSeq * 1000;
+      this.fedSrcQueue.push(s);
+      this.tsToSrc.set(ts, s);
+      this.lastFedSrc = s;
+      this.decoder.decode(
+        new EncodedVideoChunk({
+          type: pkt.type,
+          timestamp: ts,
+          duration: Math.max(1, Math.round(pkt.duration * 1_000_000)),
+          data: pkt.data,
+        }),
+      );
+      if (pkt.type === "key") this.keyRequired = false;
+    }
+
+    // Wait briefly for lookahead to push targetSrc out without flushing
+    let attempts = 0;
+    while (!this.decodedFrames.has(targetSrc) && !this.decodeError && attempts < 20) {
+      attempts++;
+      await new Promise<void>((resolve) => {
+        this.frameNotify = resolve;
+        setTimeout(resolve, 10);
+      });
+    }
+
+    if (
+      !this.decodedFrames.has(targetSrc) &&
+      !this.decodeError &&
+      this.decoder.state === "configured"
+    ) {
+      this.keyRequired = true;
+      await this.decoder.flush();
+    }
+
+    for (const [k, f] of this.decodedFrames) {
+      if (k < targetSrc) {
+        f.close();
+        this.decodedFrames.delete(k);
+      }
+    }
+    const result = this.decodedFrames.get(targetSrc) ?? null;
+    if (result) this.decodedFrames.delete(targetSrc);
+    return result;
+  }
+
+  public dispose() {
+    this.closeBuffer();
+    this.tsToSrc.clear();
+    this.fedSrcQueue.length = 0;
+    if (this.decoder) {
+      try {
+        if (this.decoder.state !== "closed") this.decoder.close();
+      } catch {
+        // ignore
+      }
+      this.decoder = null;
+    }
+  }
+}
+
 const runBakeAttempt = async (
   jobId: string,
   packets: ReturnType<typeof unpackSlabToPackets>,
@@ -877,6 +1099,9 @@ const runBakeAttempt = async (
   width: number,
   height: number,
   codec: VideoCodec,
+  cleanMedias: UnpackedCleanMedia[],
+  epochPrerolls: BakeEpochPreroll[],
+  fadeOverlays: BakeFadeOverlay[],
 ): Promise<ArrayBuffer> => {
   const output = new Output({
     format: new Mp4OutputFormat(),
@@ -894,9 +1119,36 @@ const runBakeAttempt = async (
   output.addVideoTrack(sampleSource);
   await output.start();
 
+  const prerollMap = new Map<number, BakeEpochPreroll>();
+  for (const p of epochPrerolls) prerollMap.set(p.outputFrame, p);
+
+  const fadeMap = new Map<number, BakeFadeOverlay>();
+  for (const f of fadeOverlays) fadeMap.set(f.outputFrame, f);
+
+  const cleanDecoder =
+    fadeMap.size > 0 && cleanMedias.length > 0
+      ? new WorkerCleanDecoder(cleanMedias, decoderAccel)
+      : null;
+
+  let blendCanvas: OffscreenCanvas | null = null;
+  let blendCtx: OffscreenCanvasRenderingContext2D | null = null;
+  if (fadeMap.size > 0) {
+    blendCanvas = new OffscreenCanvas(width, height);
+    blendCtx = blendCanvas.getContext("2d", { alpha: false });
+  }
+
   // Decoupled async queue so VideoDecoder runs ahead while VideoSampleSource encodes
-  const frameQueue: { frame: VideoFrame; timestamp: number; duration: number }[] = [];
-  const fedTimings: { timestamp: number; duration: number }[] = [];
+  type FedEntry = { outputFrame: number; timestamp: number; duration: number } | null;
+  const frameQueue: {
+    frame: VideoFrame;
+    outputFrame: number;
+    timestamp: number;
+    duration: number;
+  }[] = [];
+  const fedEntries: FedEntry[] = [];
+  const tsToEntry = new Map<number, FedEntry>();
+  let tsSeq = 0;
+
   let queueNotify: (() => void) | null = null;
   let decodeDone = false;
   let fatalError: Error | null = null;
@@ -931,13 +1183,27 @@ const runBakeAttempt = async (
         frame.close();
         return;
       }
-      const timing = fedTimings.shift();
+      let entry: FedEntry | undefined;
+      if (tsToEntry.has(frame.timestamp)) {
+        entry = tsToEntry.get(frame.timestamp);
+        tsToEntry.delete(frame.timestamp);
+      }
+      const queued = fedEntries.shift();
+      const resolved = entry !== undefined ? entry : queued;
+
+      // Silent preroll frame for mid-clip clean reset: close immediately without encoding
+      if (resolved === null) {
+        frame.close();
+        return;
+      }
+
       frameQueue.push({
         frame,
-        timestamp: timing ? timing.timestamp : frame.timestamp / 1_000_000,
+        outputFrame: resolved ? resolved.outputFrame : -1,
+        timestamp: resolved ? resolved.timestamp : frame.timestamp / 1_000_000,
         duration:
-          timing && timing.duration > 0
-            ? timing.duration
+          resolved && resolved.duration > 0
+            ? resolved.duration
             : (frame.duration ?? 33_333) / 1_000_000,
       });
       notifyQueue();
@@ -956,7 +1222,7 @@ const runBakeAttempt = async (
   let bakedCount = 0;
   let lastProgressAt = 0;
 
-  // Consumer: wraps VideoFrame directly in zero-copy VideoSample -> encoder.
+  // Consumer: wraps VideoFrame directly (zero-copy) or composites smooth glitch fade-out -> encoder.
   // Never rejects unhandled: stores any encode error in consumerError and returns cleanly.
   let consumerError: Error | null = null;
   const consumerPromise = (async () => {
@@ -972,15 +1238,50 @@ const runBakeAttempt = async (
           continue;
         }
 
-        const sample = new VideoSample(item.frame, {
-          timestamp: item.timestamp,
-          duration: item.duration,
-        });
-        try {
-          await sampleSource.add(sample);
-        } finally {
-          sample.close();
-          item.frame.close();
+        const fade = fadeMap.get(item.outputFrame);
+        if (fade && cleanDecoder && blendCanvas && blendCtx) {
+          const cleanFrame = await cleanDecoder.decodeCleanFrame(
+            fade.mediaIndex,
+            fade.sourceFrame,
+          );
+          let blendedFrame: VideoFrame | null = null;
+          try {
+            blendCtx.globalAlpha = 1;
+            blendCtx.drawImage(item.frame, 0, 0, width, height);
+            if (cleanFrame) {
+              blendCtx.globalAlpha = fade.alpha;
+              blendCtx.drawImage(cleanFrame, 0, 0, width, height);
+              blendCtx.globalAlpha = 1;
+            }
+            blendedFrame = new VideoFrame(blendCanvas, {
+              timestamp: Math.round(item.timestamp * 1_000_000),
+              duration: Math.max(1, Math.round(item.duration * 1_000_000)),
+            });
+            const sample = new VideoSample(blendedFrame, {
+              timestamp: item.timestamp,
+              duration: item.duration,
+            });
+            try {
+              await sampleSource.add(sample);
+            } finally {
+              sample.close();
+            }
+          } finally {
+            blendedFrame?.close();
+            cleanFrame?.close();
+            item.frame.close();
+          }
+        } else {
+          const sample = new VideoSample(item.frame, {
+            timestamp: item.timestamp,
+            duration: item.duration,
+          });
+          try {
+            await sampleSource.add(sample);
+          } finally {
+            sample.close();
+            item.frame.close();
+          }
         }
 
         bakedCount++;
@@ -1000,10 +1301,44 @@ const runBakeAttempt = async (
     }
   })();
 
-  // Producer: feeds moshed packets into VideoDecoder
+  // Producer: feeds moshed packets (plus silent preroll for mid-clip clean resets) into VideoDecoder
   try {
     for (let i = 0; i < total; i++) {
       if (fatalError) throw fatalError;
+
+      // Mid-clip clean reset epoch: flush prior frames and silently decode cleanMedia[0..prerollCount-1]
+      const preroll = prerollMap.get(i);
+      if (preroll) {
+        const cleanMedia = cleanMedias[preroll.mediaIndex];
+        if (cleanMedia && cleanMedia.packets.length > 0) {
+          await decoder.flush();
+          if (fatalError) throw fatalError;
+          const count = Math.min(preroll.prerollCount, cleanMedia.packets.length);
+          for (let p = 0; p < count; p++) {
+            if (fatalError) throw fatalError;
+            while (!fatalError && decoder.decodeQueueSize >= 10) {
+              await new Promise<void>((resolve) => {
+                decodeDequeueWaiter = resolve;
+                setTimeout(resolve, 12);
+              });
+            }
+            if (fatalError) throw fatalError;
+            const pp = cleanMedia.packets[p];
+            const ts = ++tsSeq * 1000;
+            fedEntries.push(null);
+            tsToEntry.set(ts, null);
+            decoder.decode(
+              new EncodedVideoChunk({
+                type: pp.type,
+                timestamp: ts,
+                duration: Math.max(1, Math.round(pp.duration * 1_000_000)),
+                data: pp.data,
+              }),
+            );
+          }
+        }
+      }
+
       while (
         !fatalError &&
         (decoder.decodeQueueSize >= 10 || frameQueue.length >= 12)
@@ -1015,11 +1350,18 @@ const runBakeAttempt = async (
       }
       if (fatalError) throw fatalError;
       const pkt = packets[i];
-      fedTimings.push({ timestamp: pkt.timestamp, duration: pkt.duration });
+      const ts = ++tsSeq * 1000;
+      const entry: FedEntry = {
+        outputFrame: i,
+        timestamp: pkt.timestamp,
+        duration: pkt.duration,
+      };
+      fedEntries.push(entry);
+      tsToEntry.set(ts, entry);
       decoder.decode(
         new EncodedVideoChunk({
           type: pkt.type,
-          timestamp: Math.round(pkt.timestamp * 1_000_000),
+          timestamp: ts,
           duration: Math.max(1, Math.round(pkt.duration * 1_000_000)),
           data: pkt.data,
         }),
@@ -1037,6 +1379,7 @@ const runBakeAttempt = async (
     }
     await consumerPromise;
     drainQueuedFrames();
+    cleanDecoder?.dispose();
   }
 
   if (consumerError) throw consumerError;
@@ -1050,9 +1393,24 @@ const runBakeAttempt = async (
 
 const handleBake = async (req: BakeRequest) => {
   const t0 = performance.now();
-  const { jobId, packed, decoderConfig, width, height, codec } = req;
+  const {
+    jobId,
+    packed,
+    decoderConfig,
+    width,
+    height,
+    codec,
+    cleanMediaSlabs = [],
+    epochPrerolls = [],
+    fadeOverlays = [],
+  } = req;
   const packets = unpackSlabToPackets(packed);
   if (packets.length === 0) throw new Error("No packets to bake.");
+
+  const cleanMedias: UnpackedCleanMedia[] = cleanMediaSlabs.map((slab) => ({
+    packets: unpackSlabToPackets(slab.packed),
+    decoderConfig: slab.decoderConfig,
+  }));
 
   const encodeOpts = await pickBakeEncodeOptions(codec, width, height);
 
@@ -1078,6 +1436,9 @@ const handleBake = async (req: BakeRequest) => {
         width,
         height,
         codec,
+        cleanMedias,
+        epochPrerolls,
+        fadeOverlays,
       );
       break;
     } catch (err) {

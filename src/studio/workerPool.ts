@@ -446,6 +446,76 @@ export const bakePlanInWorker = async (
   const worker = createWorker();
   const { packed, transferables } = packSequencePlan(plan);
 
+  // Collect clean media slabs ONLY for medias referenced by mid-clip clean resets or glitch fade-outs
+  const mediaById = new Map(plan.clips.map((cl) => [cl.media.id, cl.media]));
+  const cleanMediaIndexMap = new Map<string, number>();
+  const cleanMediaSlabs: {
+    packed: PacketSlab;
+    decoderConfig: VideoDecoderConfig;
+  }[] = [];
+  const epochPrerolls: {
+    outputFrame: number;
+    mediaIndex: number;
+    prerollCount: number;
+  }[] = [];
+  const fadeOverlays: {
+    outputFrame: number;
+    mediaIndex: number;
+    sourceFrame: number;
+    alpha: number;
+  }[] = [];
+
+  const ensureCleanMediaIndex = (mediaId: string): number => {
+    const existing = cleanMediaIndexMap.get(mediaId);
+    if (existing !== undefined) return existing;
+    const media = mediaById.get(mediaId);
+    if (!media || media.pkts.length === 0) return -1;
+    const raw: RawPacketInput[] = media.pkts.map((p) => ({
+      data: p.data,
+      isKey: p.type === "key",
+      timestamp: p.timestamp,
+      duration: p.duration,
+    }));
+    const packedClean = packRawPacketsToSlab(raw);
+    transferables.push(...packedClean.transferables);
+    const idx = cleanMediaSlabs.length;
+    cleanMediaIndexMap.set(mediaId, idx);
+    cleanMediaSlabs.push({
+      packed: packedClean.packed,
+      decoderConfig: cloneDecoderConfig(media.decoderConfig ?? decoderConfig),
+    });
+    return idx;
+  };
+
+  for (let i = 0; i < plan.packets.length; i++) {
+    const ref = plan.packets[i];
+    if (ref.cleanResetPreroll && ref.sourceFrame > 0) {
+      const mIdx = ensureCleanMediaIndex(ref.mediaId);
+      if (mIdx >= 0) {
+        epochPrerolls.push({
+          outputFrame: i,
+          mediaIndex: mIdx,
+          prerollCount: ref.sourceFrame,
+        });
+      }
+    }
+    if (
+      ref.cleanFadeAlpha !== undefined &&
+      ref.cleanFadeAlpha > 0 &&
+      ref.cleanFadeAlpha < 1
+    ) {
+      const mIdx = ensureCleanMediaIndex(ref.mediaId);
+      if (mIdx >= 0) {
+        fadeOverlays.push({
+          outputFrame: i,
+          mediaIndex: mIdx,
+          sourceFrame: ref.sourceFrame,
+          alpha: ref.cleanFadeAlpha,
+        });
+      }
+    }
+  }
+
   return await new Promise<WorkerBinaryResult>((resolve, reject) => {
     const cleanup = () => worker.terminate();
 
@@ -480,6 +550,9 @@ export const bakePlanInWorker = async (
         width,
         height,
         codec,
+        cleanMediaSlabs,
+        epochPrerolls,
+        fadeOverlays,
       },
       transferables,
     );

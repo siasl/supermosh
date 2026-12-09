@@ -61,6 +61,10 @@ export type TimelineClip = {
   repeat: number;
   keepKeys: boolean;
   syncTime?: boolean;
+  /** Max artifacting frames before clearing on a moshed clip (0/undefined = unlimited). */
+  moshDuration?: number;
+  /** Smooth fade-out length in frames when clearing artifacting (0 = hard snap). */
+  fadeOutFrames?: number;
 };
 
 export type CompiledPacketRef = {
@@ -73,6 +77,10 @@ export type CompiledPacketRef = {
   outputDuration: number;
   keptKeyframe: boolean;
   isBloomRepeat: boolean;
+  /** True when this frame starts a clean epoch at sourceFrame > 0 (needs silent preroll 0..sourceFrame-1). */
+  cleanResetPreroll?: boolean;
+  /** When 0 < alpha < 1, blend clean decoded sourceFrame over moshed frame with this opacity. */
+  cleanFadeAlpha?: number;
 };
 
 export type ClipLayout = {
@@ -87,6 +95,9 @@ export type ClipLayout = {
   strippedKeyframeOffsets: number[];
   autoPrependedKeyframe: boolean;
   bloomIsKeyframe: boolean;
+  cleanFadeStartOffset: number | null;
+  cleanFadeLength: number;
+  cleanResetOffset: number | null;
 };
 
 export type SequencePlan = {
@@ -97,6 +108,7 @@ export type SequencePlan = {
   totalFrames: number;
   totalDurationSec: number;
   fps: number;
+  requiresBake: boolean;
 };
 
 export type MonitorMode = "program" | "source";
