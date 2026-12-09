@@ -1,16 +1,16 @@
 # Supermosh Studio
 
-A redesigned, timeline-based fork of [Supermosh](https://github.com/supermosh/supermosh.github.io), the browser datamoshing editor originally created by [Nino Filiu](https://ninofiliu.com).
+> Fork of [Supermosh](https://supermosh.github.io/) ([original repo](https://github.com/supermosh/supermosh.github.io)) by [Nino Filiu](https://ninofiliu.com).
 
-**[Open the live editor](https://siasl.github.io/supermosh/)** | [Original Supermosh](https://supermosh.github.io/) | [Original tutorial video](https://youtu.be/M1OCjF-aJyo) | [Report an issue](https://github.com/siasl/supermosh/issues)
+**[Open Supermosh Studio](https://siasl.github.io/supermosh/)** | [Original Supermosh tool](https://supermosh.github.io/) | [Original repository](https://github.com/supermosh/supermosh.github.io) | [Report an issue](https://github.com/siasl/supermosh/issues)
 
-Everything runs locally in your browser. Your clips are never uploaded to a server.
+Supermosh Studio is a redesigned, timeline-based browser datamoshing editor. Everything runs locally in your browser and your clips are never uploaded to a server.
 
 ## What this is vs. original Supermosh
 
 Original Supermosh proved you can strip H.264 keyframes and repeat delta frames directly in a browser without installing desktop tools like Avidemux or FFmpeg. Its V3 editor uses a vertical list of clip rows and rebuilds an MP4 in memory to preview changes.
 
-This fork keeps the core datamoshing idea and turns it into a horizontal non-linear video editor (NLE) built around WebCodecs workers. The untouched original V3 interface is still included at [`/v3-classic`](https://siasl.github.io/supermosh/v3-classic) if you want to compare the two side by side.
+This fork keeps the core datamoshing idea and turns it into a horizontal non-linear video editor (NLE) built around WebCodecs workers.
 
 | Area | Original Supermosh (V3) | This fork (Supermosh Studio) |
 | --- | --- | --- |

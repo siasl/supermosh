@@ -1,7 +1,6 @@
 import "./Studio.css";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link } from "react-router-dom";
 
 import {
   buildSequencePlan,
@@ -1262,15 +1261,14 @@ export const Studio = () => {
           </h1>
 
           <nav className="nle-topbar-nav" aria-label="Workspace navigation">
-            <Link to="/about" className="nle-nav-link">
+            <a
+              href="https://github.com/siasl/supermosh#readme"
+              target="_blank"
+              rel="noreferrer"
+              className="nle-nav-link"
+            >
               About
-            </Link>
-            <Link to="/v3-classic" className="nle-nav-link">
-              Classic V3
-            </Link>
-            <Link to="/v2" className="nle-nav-link">
-              Legacy V2
-            </Link>
+            </a>
           </nav>
         </div>
 

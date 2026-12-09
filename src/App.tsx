@@ -1,56 +1,29 @@
-import { lazy, Suspense } from "react";
-import { Link, Route, Routes, useLocation } from "react-router-dom";
+import { useEffect } from "react";
+import { Navigate, Route, Routes } from "react-router-dom";
 
-import { Icon } from "./components/Icon";
 import { Studio } from "./studio/Studio";
 
-const Home = lazy(() =>
-  import("./Home").then((m) => ({ default: m.Home })),
-);
-const V2 = lazy(() =>
-  import("./v2/V2").then((m) => ({ default: m.V2 })),
-);
-const V3Classic = lazy(() =>
-  import("@classic-v3").then((m) => ({ default: m.V3 })),
-);
+const README_URL = "https://github.com/siasl/supermosh#readme";
 
-export const App = () => {
-  const { pathname } = useLocation();
-  const isStudioRoute = pathname === "/" || pathname === "/v3";
-
+const AboutRedirect = () => {
+  useEffect(() => {
+    window.location.replace(README_URL);
+  }, []);
   return (
-    <>
-      {!isStudioRoute && (
-        <nav>
-          <Link to="/" className="link-button">
-            <Icon name="movie" /> <span className="no-mobile">Studio</span>
-          </Link>
-          <Link to="/about" className="link-button">
-            <Icon name="home" /> <span className="no-mobile">About</span>
-          </Link>
-          <Link to="/v3-classic" className="link-button">
-            <Icon name="movie" /> <span className="no-mobile">Classic V3</span>
-          </Link>
-          <Link to="/v2" className="link-button">
-            <Icon name="history" /> <span className="no-mobile">Legacy V2</span>
-          </Link>
-          <a
-            href="https://github.com/supermosh/supermosh.github.io"
-            className="link-button"
-          >
-            <Icon name="data_object" /> <span className="no-mobile">GitHub</span>
-          </a>
-        </nav>
-      )}
-      <Suspense fallback={<div style={{ padding: 24 }}>Loading...</div>}>
-        <Routes>
-          <Route path="/" element={<Studio />} />
-          <Route path="/v3" element={<Studio />} />
-          <Route path="/v3-classic" element={<V3Classic />} />
-          <Route path="/about" element={<Home />} />
-          <Route path="/v2" element={<V2 />} />
-        </Routes>
-      </Suspense>
-    </>
+    <div style={{ padding: 24 }}>
+      Opening README...{" "}
+      <a href={README_URL} rel="noreferrer">
+        View on GitHub
+      </a>
+    </div>
   );
 };
+
+export const App = () => (
+  <Routes>
+    <Route path="/" element={<Studio />} />
+    <Route path="/v3" element={<Studio />} />
+    <Route path="/about" element={<AboutRedirect />} />
+    <Route path="*" element={<Navigate to="/" replace />} />
+  </Routes>
+);
