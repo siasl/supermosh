@@ -2,6 +2,7 @@ import type {
   ClipLayout,
   CompiledPacketRef,
   MediaItem,
+  MoshBlendMode,
   MoshPacket,
   SequencePlan,
   TimelineClip,
@@ -136,6 +137,18 @@ export const clampClipToMedia = (
     clip.fadeOutFrames !== undefined
       ? Math.max(0, Math.min(300, Math.round(clip.fadeOutFrames)))
       : undefined;
+  const resetEverySec =
+    clip.resetEverySec !== undefined
+      ? Math.max(0, Math.min(30, Number(clip.resetEverySec.toFixed(1))))
+      : undefined;
+  const moshIntensity =
+    clip.moshIntensity !== undefined
+      ? Math.max(0, Math.min(1, Number(clip.moshIntensity.toFixed(2))))
+      : undefined;
+  const healRate =
+    clip.healRate !== undefined
+      ? Math.max(0, Math.min(1, Number(clip.healRate.toFixed(2))))
+      : undefined;
   return {
     ...clip,
     from,
@@ -145,6 +158,9 @@ export const clampClipToMedia = (
     rate,
     ...(moshDuration !== undefined ? { moshDuration } : {}),
     ...(fadeOutFrames !== undefined ? { fadeOutFrames } : {}),
+    ...(resetEverySec !== undefined ? { resetEverySec } : {}),
+    ...(moshIntensity !== undefined ? { moshIntensity } : {}),
+    ...(healRate !== undefined ? { healRate } : {}),
   };
 };
 
@@ -190,7 +206,8 @@ export const buildSequencePlan = (
     const isVeryFirstOutputClip = layoutClips.length === 0;
     const indices = computeIndicesForClip(clip);
     const maxPktIdx = media.pkts.length - 1;
-    const defaultDur = 1 / Math.max(1, media.fps);
+    const clipFps = Math.max(1, media.fps);
+    const defaultDur = 1 / clipFps;
     const rate = clip.effect === "stretch" ? clip.rate : 1;
     const isBloom = clip.effect === "glide";
 
@@ -198,11 +215,17 @@ export const buildSequencePlan = (
     const rawTotalFrames = repeatCount * indices.length;
     const requestedFade = Math.max(0, Math.round(clip.fadeOutFrames ?? 0));
     const requestedMoshLimit = Math.max(0, Math.round(clip.moshDuration ?? 0));
+    const requestedResetSec = Math.max(0, clip.resetEverySec ?? 0);
+    const baseIntensity =
+      clip.moshIntensity !== undefined ? clip.moshIntensity : 1;
+    const healRate = clip.healRate ?? 0;
+    const blendMode: MoshBlendMode = clip.blendMode ?? "source-over";
 
-    // Determine glitch-clear / fade schedule (applies to clips after the first clip)
+    // Determine glitch-clear / fade / periodic-reset schedule
     let cleanFadeStartOffset: number | null = null;
     let cleanFadeLength = 0;
     let cleanResetOffset: number | null = null;
+    let resetIntervalFrames = 0;
 
     if (!isVeryFirstOutputClip && rawTotalFrames > 0) {
       if (clip.keepKeys) {
@@ -235,8 +258,28 @@ export const buildSequencePlan = (
             cleanResetOffset = requestedMoshLimit;
           }
         }
+      } else if (requestedResetSec > 0) {
+        resetIntervalFrames = Math.max(
+          2,
+          Math.round((requestedResetSec * clipFps) / Math.max(0.05, rate)),
+        );
       }
+    } else if (
+      isVeryFirstOutputClip &&
+      !clip.keepKeys &&
+      requestedResetSec > 0 &&
+      (isBloom || clip.effect === "stretch" || repeatCount > 1)
+    ) {
+      resetIntervalFrames = Math.max(
+        2,
+        Math.round((requestedResetSec * clipFps) / Math.max(0.05, rate)),
+      );
     }
+
+    const periodicFadeLen =
+      resetIntervalFrames > 0 && requestedFade > 0
+        ? Math.min(requestedFade, resetIntervalFrames - 1)
+        : 0;
 
     for (let r = 0; r < repeatCount; r++) {
       // First emitted packet of the entire sequence must start on a keyframe
@@ -283,20 +326,33 @@ export const buildSequencePlan = (
         const isSequenceStart = compiled.length === 0;
         const offsetInClip = currentFrame - clipStartFrame;
 
-        const inFadeZone =
+        const inOneShotFade =
           cleanFadeStartOffset !== null &&
           cleanFadeLength > 0 &&
           offsetInClip >= cleanFadeStartOffset &&
           offsetInClip < cleanFadeStartOffset + cleanFadeLength;
-        const isCleanResetFrame =
+        const isOneShotReset =
           cleanResetOffset !== null && offsetInClip === cleanResetOffset;
-        const isAfterCleanReset =
+        const isAfterOneShotReset =
           cleanResetOffset !== null && offsetInClip > cleanResetOffset;
+
+        const isPeriodicReset =
+          resetIntervalFrames > 0 &&
+          offsetInClip > 0 &&
+          offsetInClip % resetIntervalFrames === 0;
+        const posInPeriodicCycle =
+          resetIntervalFrames > 0 ? offsetInClip % resetIntervalFrames : 0;
+        const inPeriodicFade =
+          periodicFadeLen > 0 &&
+          posInPeriodicCycle >= resetIntervalFrames - periodicFadeLen;
+
+        const inFadeZone = inOneShotFade || inPeriodicFade;
+        const isCleanResetFrame = isOneShotReset || isPeriodicReset;
 
         let pkt = origPkt;
         let keptKeyframe = false;
         let cleanResetPreroll = false;
-        let cleanFadeAlpha: number | undefined;
+        let fadeOutProgress = 0;
 
         if (isSequenceStart) {
           keptKeyframe = origPkt.type === "key";
@@ -306,8 +362,14 @@ export const buildSequencePlan = (
             const deltaIdx = findNearestDeltaFrame(media.pkts, sourceFrame);
             pkt = media.pkts[deltaIdx] ?? origPkt;
           }
-          const fadeStep = offsetInClip - cleanFadeStartOffset!;
-          cleanFadeAlpha = smoothstep((fadeStep + 1) / (cleanFadeLength + 1));
+          if (inOneShotFade) {
+            const fadeStep = offsetInClip - cleanFadeStartOffset!;
+            fadeOutProgress = smoothstep((fadeStep + 1) / (cleanFadeLength + 1));
+          } else {
+            const fadeStep =
+              posInPeriodicCycle - (resetIntervalFrames - periodicFadeLen);
+            fadeOutProgress = smoothstep((fadeStep + 1) / (periodicFadeLen + 1));
+          }
           requiresBake = true;
         } else if (isCleanResetFrame) {
           if (origPkt.type === "key") {
@@ -317,7 +379,7 @@ export const buildSequencePlan = (
             cleanResetPreroll = true;
             requiresBake = true;
           }
-        } else if (isAfterCleanReset) {
+        } else if (isAfterOneShotReset) {
           // Already inside the clean epoch: keep any natural keyframes too
           keptKeyframe = origPkt.type === "key";
         } else {
@@ -328,6 +390,39 @@ export const buildSequencePlan = (
             continue;
           }
           keptKeyframe = origPkt.type === "key";
+        }
+
+        // Compute effective moshed-layer opacity & blend mode over clean source
+        let moshAlpha: number | undefined;
+        let cleanFadeAlpha: number | undefined;
+        let activeBlendMode: MoshBlendMode | undefined;
+
+        const canComposite =
+          !isSequenceStart &&
+          !isCleanResetFrame &&
+          !isAfterOneShotReset &&
+          (!isVeryFirstOutputClip || isBloom || clip.effect === "stretch" || repeatCount > 1);
+
+        if (canComposite) {
+          let weight = baseIntensity;
+          if (fadeOutProgress > 0) {
+            weight *= 1 - fadeOutProgress;
+          }
+          if (healRate > 0) {
+            const cycleOffset =
+              resetIntervalFrames > 0
+                ? offsetInClip % resetIntervalFrames
+                : offsetInClip;
+            const elapsedSec = (cycleOffset * rate) / clipFps;
+            weight *= Math.exp(-(healRate * 2.5) * elapsedSec);
+          }
+          const clampedWeight = Math.max(0, Math.min(1, weight));
+          if (clampedWeight < 0.999 || blendMode !== "source-over") {
+            moshAlpha = clampedWeight;
+            cleanFadeAlpha = 1 - clampedWeight;
+            activeBlendMode = blendMode;
+            requiresBake = true;
+          }
         }
 
         const baseDur = pkt.duration > 0 ? pkt.duration : defaultDur;
@@ -351,6 +446,8 @@ export const buildSequencePlan = (
           isBloomRepeat: isBloom,
           ...(cleanResetPreroll ? { cleanResetPreroll: true } : {}),
           ...(cleanFadeAlpha !== undefined ? { cleanFadeAlpha } : {}),
+          ...(moshAlpha !== undefined ? { moshAlpha } : {}),
+          ...(activeBlendMode !== undefined ? { blendMode: activeBlendMode } : {}),
         });
 
         currentFrame++;

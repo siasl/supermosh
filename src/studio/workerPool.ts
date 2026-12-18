@@ -463,6 +463,8 @@ export const bakePlanInWorker = async (
     mediaIndex: number;
     sourceFrame: number;
     alpha: number;
+    moshAlpha: number;
+    blendMode: GlobalCompositeOperation;
   }[] = [];
 
   const ensureCleanMediaIndex = (mediaId: string): number => {
@@ -499,18 +501,25 @@ export const bakePlanInWorker = async (
         });
       }
     }
-    if (
-      ref.cleanFadeAlpha !== undefined &&
-      ref.cleanFadeAlpha > 0 &&
-      ref.cleanFadeAlpha < 1
-    ) {
+    const hasComposite =
+      ref.moshAlpha !== undefined ||
+      (ref.cleanFadeAlpha !== undefined &&
+        ref.cleanFadeAlpha > 0 &&
+        ref.cleanFadeAlpha < 1);
+    if (hasComposite) {
       const mIdx = ensureCleanMediaIndex(ref.mediaId);
       if (mIdx >= 0) {
+        const moshAlpha =
+          ref.moshAlpha !== undefined
+            ? ref.moshAlpha
+            : 1 - (ref.cleanFadeAlpha ?? 0);
         fadeOverlays.push({
           outputFrame: i,
           mediaIndex: mIdx,
           sourceFrame: ref.sourceFrame,
-          alpha: ref.cleanFadeAlpha,
+          alpha: 1 - moshAlpha,
+          moshAlpha,
+          blendMode: ref.blendMode ?? "source-over",
         });
       }
     }

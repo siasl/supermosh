@@ -128,9 +128,9 @@ export const ExportModal = memo(function ExportModal({
             {plan.requiresBake && (
               <div className="nle-inline-alert nle-banner-warn" role="status">
                 <span>
-                  This sequence uses smooth glitch fades or mid-clip clean
-                  resets. Use Baked Standard Video below to include them in the
-                  exported file.
+                  This sequence uses glitch fades, mid-clip resets, heal,
+                  intensity, or blend modes. Use Baked Standard Video below to
+                  preserve them in the exported file.
                 </span>
               </div>
             )}

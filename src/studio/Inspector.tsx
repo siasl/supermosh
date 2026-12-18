@@ -13,6 +13,8 @@ import {
   ClipEffect,
   ClipLayout,
   MediaItem,
+  MOSH_BLEND_MODES,
+  MoshBlendMode,
   TimelineClip,
   TrimPreview,
 } from "./types";
@@ -222,7 +224,7 @@ export const Inspector = memo(function Inspector({
                 </p>
               )}
 
-              {/* Artifacting duration & smooth fade-out controls */}
+              {/* Artifacting duration, periodic reset & smooth fade-out controls */}
               {selectedIndex > 0 && selectedLayout.outputFrames >= 2 && (
                 <div className="nle-subpanel">
                   {!selectedLayout.clip.keepKeys ? (
@@ -237,19 +239,30 @@ export const Inspector = memo(function Inspector({
                             )}
                           </span>
                         )}
+                        {!(selectedLayout.clip.moshDuration ?? 0) &&
+                          (selectedLayout.clip.resetEverySec ?? 0) > 0 && (
+                            <span className="nle-mono nle-text-muted">
+                              every {selectedLayout.clip.resetEverySec}s
+                            </span>
+                          )}
                       </div>
                       <div className="nle-seg-group nle-seg-full">
                         <button
                           type="button"
                           className={`nle-seg-btn${
-                            !(selectedLayout.clip.moshDuration ?? 0)
+                            !(selectedLayout.clip.moshDuration ?? 0) &&
+                            !(selectedLayout.clip.resetEverySec ?? 0)
                               ? " is-active"
                               : ""
                           }`}
-                          aria-pressed={!(selectedLayout.clip.moshDuration ?? 0)}
+                          aria-pressed={
+                            !(selectedLayout.clip.moshDuration ?? 0) &&
+                            !(selectedLayout.clip.resetEverySec ?? 0)
+                          }
                           onClick={() =>
                             onUpdateClip(selectedLayout.clip.id, {
                               moshDuration: 0,
+                              resetEverySec: 0,
                             })
                           }
                         >
@@ -273,14 +286,177 @@ export const Inspector = memo(function Inspector({
                             );
                             onUpdateClip(selectedLayout.clip.id, {
                               moshDuration: defaultLimit,
+                              resetEverySec: 0,
                               fadeOutFrames:
                                 selectedLayout.clip.fadeOutFrames ?? 15,
                             });
                           }}
                         >
-                          Clear after N frames
+                          Clear after
+                        </button>
+                        <button
+                          type="button"
+                          className={`nle-seg-btn${
+                            !(selectedLayout.clip.moshDuration ?? 0) &&
+                            (selectedLayout.clip.resetEverySec ?? 0) > 0
+                              ? " is-active is-clean"
+                              : ""
+                          }`}
+                          aria-pressed={
+                            !(selectedLayout.clip.moshDuration ?? 0) &&
+                            (selectedLayout.clip.resetEverySec ?? 0) > 0
+                          }
+                          onClick={() =>
+                            onUpdateClip(selectedLayout.clip.id, {
+                              moshDuration: 0,
+                              resetEverySec:
+                                (selectedLayout.clip.resetEverySec ?? 0) > 0
+                                  ? selectedLayout.clip.resetEverySec
+                                  : 2.0,
+                              fadeOutFrames:
+                                selectedLayout.clip.fadeOutFrames ?? 0,
+                            })
+                          }
+                        >
+                          Reset every
                         </button>
                       </div>
+
+                      {!(selectedLayout.clip.moshDuration ?? 0) &&
+                        (selectedLayout.clip.resetEverySec ?? 0) > 0 && (() => {
+                          const resetSec =
+                            selectedLayout.clip.resetEverySec ?? 2.0;
+                          const fadeFrames =
+                            selectedLayout.clip.fadeOutFrames ?? 0;
+                          const intervalFrames = Math.max(
+                            2,
+                            Math.round(
+                              resetSec * Math.max(1, selectedLayout.media.fps),
+                            ),
+                          );
+                          const maxFade = Math.max(
+                            2,
+                            Math.min(120, intervalFrames - 1),
+                          );
+
+                          return (
+                            <>
+                              <div className="nle-field-row">
+                                <label
+                                  htmlFor="inspector-reset-every"
+                                  className="nle-label"
+                                >
+                                  Reset interval (sec)
+                                </label>
+                                <span className="nle-mono nle-text-muted">
+                                  {resetSec.toFixed(1)}s ({intervalFrames}f)
+                                </span>
+                              </div>
+                              <div className="nle-slider-row">
+                                <input
+                                  id="inspector-reset-every"
+                                  type="range"
+                                  className="nle-range"
+                                  min={0.5}
+                                  max={30}
+                                  step={0.5}
+                                  value={resetSec}
+                                  onChange={(e) =>
+                                    onUpdateClip(selectedLayout.clip.id, {
+                                      resetEverySec: e.target.valueAsNumber,
+                                    })
+                                  }
+                                />
+                                <NumberInput
+                                  value={resetSec}
+                                  min={0.5}
+                                  max={30}
+                                  step={0.5}
+                                  onChange={(resetEverySec) =>
+                                    onUpdateClip(selectedLayout.clip.id, {
+                                      resetEverySec,
+                                    })
+                                  }
+                                />
+                              </div>
+
+                              <div className="nle-field-row">
+                                <span className="nle-label">Reset style</span>
+                              </div>
+                              <div className="nle-seg-group nle-seg-full">
+                                <button
+                                  type="button"
+                                  className={`nle-seg-btn${
+                                    fadeFrames === 0 ? " is-active" : ""
+                                  }`}
+                                  aria-pressed={fadeFrames === 0}
+                                  onClick={() =>
+                                    onUpdateClip(selectedLayout.clip.id, {
+                                      fadeOutFrames: 0,
+                                    })
+                                  }
+                                >
+                                  Hard snap
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`nle-seg-btn${
+                                    fadeFrames > 0 ? " is-active is-clean" : ""
+                                  }`}
+                                  aria-pressed={fadeFrames > 0}
+                                  onClick={() =>
+                                    onUpdateClip(selectedLayout.clip.id, {
+                                      fadeOutFrames: Math.min(maxFade, 10),
+                                    })
+                                  }
+                                >
+                                  Smooth fade
+                                </button>
+                              </div>
+
+                              {fadeFrames > 0 && (
+                                <>
+                                  <div className="nle-field-row">
+                                    <label
+                                      htmlFor="inspector-periodic-fade"
+                                      className="nle-label"
+                                    >
+                                      Fade length (frames)
+                                    </label>
+                                    <span className="nle-mono nle-text-muted">
+                                      {Math.min(maxFade, fadeFrames)}f
+                                    </span>
+                                  </div>
+                                  <div className="nle-slider-row">
+                                    <input
+                                      id="inspector-periodic-fade"
+                                      type="range"
+                                      className="nle-range"
+                                      min={2}
+                                      max={maxFade}
+                                      value={Math.min(maxFade, fadeFrames)}
+                                      onChange={(e) =>
+                                        onUpdateClip(selectedLayout.clip.id, {
+                                          fadeOutFrames: e.target.valueAsNumber,
+                                        })
+                                      }
+                                    />
+                                    <NumberInput
+                                      value={Math.min(maxFade, fadeFrames)}
+                                      min={2}
+                                      max={maxFade}
+                                      onChange={(fadeOutFrames) =>
+                                        onUpdateClip(selectedLayout.clip.id, {
+                                          fadeOutFrames,
+                                        })
+                                      }
+                                    />
+                                  </div>
+                                </>
+                              )}
+                            </>
+                          );
+                        })()}
 
                       {(selectedLayout.clip.moshDuration ?? 0) > 0 && (() => {
                         const maxMosh = Math.max(
@@ -517,6 +693,123 @@ export const Inspector = memo(function Inspector({
                 </div>
               )}
             </div>
+
+            {/* Mosh Mix & Recovery (Intensity, Heal, Blend Mode) */}
+            {(selectedIndex > 0 ||
+              selectedLayout.clip.effect !== "copy" ||
+              selectedLayout.clip.repeat > 1) &&
+              (() => {
+                const intensityPct = Math.round(
+                  (selectedLayout.clip.moshIntensity ?? 1) * 100,
+                );
+                const healPct = Math.round(
+                  (selectedLayout.clip.healRate ?? 0) * 100,
+                );
+                const blendMode: MoshBlendMode =
+                  selectedLayout.clip.blendMode ?? "source-over";
+                const isCustomMix =
+                  intensityPct < 100 ||
+                  healPct > 0 ||
+                  blendMode !== "source-over";
+
+                return (
+                  <div className="nle-field-group">
+                    <div className="nle-field-row">
+                      <span className="nle-label">Mosh mix &amp; recovery</span>
+                      {isCustomMix && (
+                        <button
+                          type="button"
+                          className="nle-btn nle-btn-xs"
+                          onClick={() =>
+                            onUpdateClip(selectedLayout.clip.id, {
+                              moshIntensity: 1,
+                              healRate: 0,
+                              blendMode: "source-over",
+                            })
+                          }
+                        >
+                          Reset
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="nle-field-row">
+                      <label
+                        htmlFor="inspector-mosh-intensity"
+                        className="nle-label"
+                      >
+                        Intensity
+                      </label>
+                      <span className="nle-mono nle-text-muted">
+                        {intensityPct}%
+                      </span>
+                    </div>
+                    <input
+                      id="inspector-mosh-intensity"
+                      type="range"
+                      className="nle-range"
+                      min={0}
+                      max={100}
+                      value={intensityPct}
+                      onChange={(e) =>
+                        onUpdateClip(selectedLayout.clip.id, {
+                          moshIntensity: e.target.valueAsNumber / 100,
+                        })
+                      }
+                    />
+
+                    <div className="nle-field-row">
+                      <label
+                        htmlFor="inspector-mosh-heal"
+                        className="nle-label"
+                      >
+                        Heal
+                      </label>
+                      <span className="nle-mono nle-text-muted">
+                        {healPct === 0 ? "Off" : `${healPct}%`}
+                      </span>
+                    </div>
+                    <input
+                      id="inspector-mosh-heal"
+                      type="range"
+                      className="nle-range"
+                      min={0}
+                      max={100}
+                      value={healPct}
+                      onChange={(e) =>
+                        onUpdateClip(selectedLayout.clip.id, {
+                          healRate: e.target.valueAsNumber / 100,
+                        })
+                      }
+                    />
+
+                    <div className="nle-field-row">
+                      <label
+                        htmlFor="inspector-blend-mode"
+                        className="nle-label"
+                      >
+                        Blend mode
+                      </label>
+                      <select
+                        id="inspector-blend-mode"
+                        className="nle-select nle-select-compact"
+                        value={blendMode}
+                        onChange={(e) =>
+                          onUpdateClip(selectedLayout.clip.id, {
+                            blendMode: e.target.value as MoshBlendMode,
+                          })
+                        }
+                      >
+                        {MOSH_BLEND_MODES.map((m) => (
+                          <option key={m.value} value={m.value}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                );
+              })()}
 
             {/* Clip Effect Mode */}
             <div className="nle-field-group">

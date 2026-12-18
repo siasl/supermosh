@@ -152,19 +152,24 @@ export const Monitor = ({
       },
       getFadeOverlay: (i: number) => {
         const ref = packets[i];
-        if (
-          !ref ||
-          ref.cleanFadeAlpha === undefined ||
-          ref.cleanFadeAlpha <= 0 ||
-          ref.cleanFadeAlpha >= 1
-        ) {
-          return null;
-        }
+        if (!ref) return null;
+        const hasComposite =
+          ref.moshAlpha !== undefined ||
+          (ref.cleanFadeAlpha !== undefined &&
+            ref.cleanFadeAlpha > 0 &&
+            ref.cleanFadeAlpha < 1);
+        if (!hasComposite) return null;
         const media = mediaById.get(ref.mediaId);
         const cfg = media?.decoderConfig ?? decoderConfig;
         if (!media || media.pkts.length === 0 || !cfg) return null;
+        const moshAlpha =
+          ref.moshAlpha !== undefined
+            ? ref.moshAlpha
+            : 1 - (ref.cleanFadeAlpha ?? 0);
         return {
-          alpha: ref.cleanFadeAlpha,
+          alpha: 1 - moshAlpha,
+          moshAlpha,
+          blendMode: ref.blendMode ?? "source-over",
           mediaId: media.id,
           sourceFrame: ref.sourceFrame,
           totalMediaFrames: media.pkts.length,

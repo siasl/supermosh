@@ -21,7 +21,12 @@ export type EpochPreroll = {
 };
 
 export type FadeOverlay = {
+  /** Clean-frame alpha (0..1) when using normal crossfade; superseded by moshAlpha when provided. */
   alpha: number;
+  /** Moshed-frame opacity drawn over clean base (0..1). Defaults to 1 - alpha. */
+  moshAlpha?: number;
+  /** Canvas blend mode for drawing moshed frame over clean base (default "source-over"). */
+  blendMode?: GlobalCompositeOperation;
   mediaId: string;
   sourceFrame: number;
   totalMediaFrames: number;
@@ -432,7 +437,10 @@ export class LiveMoshDecoder {
   private tsSeq = 0;
 
   private cleanProvider: CleanFrameProvider | null = null;
-  private pendingFadeMap = new Map<number, { bmp: ImageBitmap; alpha: number }>();
+  private pendingFadeMap = new Map<
+    number,
+    { bmp: ImageBitmap; moshAlpha: number; blendMode: GlobalCompositeOperation }
+  >();
 
   private recentFed: PacketDebugInfo[] = [];
   private poisonIndices = new Set<number>();
@@ -628,23 +636,15 @@ export class LiveMoshDecoder {
               this.canvas.width = frame.displayWidth;
               this.canvas.height = frame.displayHeight;
             }
-            this.ctx.globalAlpha = 1;
-            this.ctx.drawImage(
-              frame,
-              0,
-              0,
-              this.canvas.width,
-              this.canvas.height,
-            );
-
-            // Composite smooth glitch fade-out overlay when active on this frame
+            // Composite clean base + moshed top when Intensity, Heal, Fade, or Blend Mode is active
             const fadeEntry = this.pendingFadeMap.get(resolvedIdx);
             let compositedFade = false;
             if (fadeEntry) {
               this.pendingFadeMap.delete(resolvedIdx);
               try {
                 if (fadeEntry.bmp.width > 0 && fadeEntry.bmp.height > 0) {
-                  this.ctx.globalAlpha = fadeEntry.alpha;
+                  this.ctx.globalCompositeOperation = "source-over";
+                  this.ctx.globalAlpha = 1;
                   this.ctx.drawImage(
                     fadeEntry.bmp,
                     0,
@@ -652,12 +652,36 @@ export class LiveMoshDecoder {
                     this.canvas.width,
                     this.canvas.height,
                   );
+                  if (fadeEntry.moshAlpha > 0) {
+                    this.ctx.globalCompositeOperation = fadeEntry.blendMode;
+                    this.ctx.globalAlpha = fadeEntry.moshAlpha;
+                    this.ctx.drawImage(
+                      frame,
+                      0,
+                      0,
+                      this.canvas.width,
+                      this.canvas.height,
+                    );
+                  }
+                  this.ctx.globalCompositeOperation = "source-over";
                   this.ctx.globalAlpha = 1;
                   compositedFade = true;
                 }
               } catch {
+                this.ctx.globalCompositeOperation = "source-over";
                 this.ctx.globalAlpha = 1;
               }
+            }
+            if (!compositedFade) {
+              this.ctx.globalCompositeOperation = "source-over";
+              this.ctx.globalAlpha = 1;
+              this.ctx.drawImage(
+                frame,
+                0,
+                0,
+                this.canvas.width,
+                this.canvas.height,
+              );
             }
 
             this.lastDrawnIdx = resolvedIdx;
@@ -966,7 +990,12 @@ export class LiveMoshDecoder {
               fadeReady = false;
               break;
             }
-            this.pendingFadeMap.set(i, { bmp: hit, alpha: fade.alpha });
+            this.pendingFadeMap.set(i, {
+              bmp: hit,
+              moshAlpha:
+                fade.moshAlpha !== undefined ? fade.moshAlpha : 1 - fade.alpha,
+              blendMode: fade.blendMode ?? "source-over",
+            });
             this.cleanProvider?.prefetch(fade);
           }
         }
@@ -1071,7 +1100,12 @@ export class LiveMoshDecoder {
           }
           const bmp = await this.cleanProvider.getCleanBitmap(fade, playbackMode);
           if (bmp && !this.disposed) {
-            this.pendingFadeMap.set(i, { bmp, alpha: fade.alpha });
+            this.pendingFadeMap.set(i, {
+              bmp,
+              moshAlpha:
+                fade.moshAlpha !== undefined ? fade.moshAlpha : 1 - fade.alpha,
+              blendMode: fade.blendMode ?? "source-over",
+            });
           }
         }
       }

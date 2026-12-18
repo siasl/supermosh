@@ -18,6 +18,25 @@ export const EXPORT_VIDEO_CODECS: ExportVideoCodec[] = [
 
 export type ClipEffect = "copy" | "glide" | "stretch";
 
+export type MoshBlendMode =
+  | "source-over"
+  | "screen"
+  | "lighten"
+  | "darken"
+  | "multiply"
+  | "overlay"
+  | "difference";
+
+export const MOSH_BLEND_MODES: { value: MoshBlendMode; label: string }[] = [
+  { value: "source-over", label: "Normal" },
+  { value: "screen", label: "Screen" },
+  { value: "lighten", label: "Lighten" },
+  { value: "darken", label: "Darken" },
+  { value: "multiply", label: "Multiply" },
+  { value: "overlay", label: "Overlay" },
+  { value: "difference", label: "Difference" },
+];
+
 export type MediaStatus = "converting" | "ready" | "error";
 
 export type IngestMode = "direct" | "hardware" | "ffmpeg" | "cached";
@@ -65,6 +84,14 @@ export type TimelineClip = {
   moshDuration?: number;
   /** Smooth fade-out length in frames when clearing artifacting (0 = hard snap). */
   fadeOutFrames?: number;
+  /** Periodic clean reset interval in seconds inside a moshed clip (0/undefined = off). */
+  resetEverySec?: number;
+  /** Moshed layer opacity over clean source (0 to 1, default 1 = 100%). */
+  moshIntensity?: number;
+  /** Continuous recovery rate (0 to 1, default 0). Higher heals artifacts back to clean faster. */
+  healRate?: number;
+  /** Canvas blend mode when compositing the moshed frame over clean video. */
+  blendMode?: MoshBlendMode;
 };
 
 export type CompiledPacketRef = {
@@ -79,8 +106,12 @@ export type CompiledPacketRef = {
   isBloomRepeat: boolean;
   /** True when this frame starts a clean epoch at sourceFrame > 0 (needs silent preroll 0..sourceFrame-1). */
   cleanResetPreroll?: boolean;
-  /** When 0 < alpha < 1, blend clean decoded sourceFrame over moshed frame with this opacity. */
+  /** When 0 < alpha < 1, blend clean decoded sourceFrame over moshed frame with this opacity (deprecated alias kept in sync with moshAlpha). */
   cleanFadeAlpha?: number;
+  /** Opacity of moshed frame drawn over clean source (0..1). Present only when compositing over clean source is needed. */
+  moshAlpha?: number;
+  /** Blend mode for drawing moshed frame over clean source (default "source-over"). */
+  blendMode?: MoshBlendMode;
 };
 
 export type ClipLayout = {

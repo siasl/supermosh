@@ -59,6 +59,8 @@ type BakeFadeOverlay = {
   mediaIndex: number;
   sourceFrame: number;
   alpha: number;
+  moshAlpha?: number;
+  blendMode?: GlobalCompositeOperation;
 };
 
 type BakeRequest = {
@@ -1246,13 +1248,23 @@ const runBakeAttempt = async (
           );
           let blendedFrame: VideoFrame | null = null;
           try {
+            const moshAlpha =
+              fade.moshAlpha !== undefined ? fade.moshAlpha : 1 - fade.alpha;
+            const blendMode = fade.blendMode ?? "source-over";
+            blendCtx.globalCompositeOperation = "source-over";
             blendCtx.globalAlpha = 1;
-            blendCtx.drawImage(item.frame, 0, 0, width, height);
             if (cleanFrame) {
-              blendCtx.globalAlpha = fade.alpha;
               blendCtx.drawImage(cleanFrame, 0, 0, width, height);
-              blendCtx.globalAlpha = 1;
+              if (moshAlpha > 0) {
+                blendCtx.globalCompositeOperation = blendMode;
+                blendCtx.globalAlpha = moshAlpha;
+                blendCtx.drawImage(item.frame, 0, 0, width, height);
+              }
+            } else {
+              blendCtx.drawImage(item.frame, 0, 0, width, height);
             }
+            blendCtx.globalCompositeOperation = "source-over";
+            blendCtx.globalAlpha = 1;
             blendedFrame = new VideoFrame(blendCanvas, {
               timestamp: Math.round(item.timestamp * 1_000_000),
               duration: Math.max(1, Math.round(item.duration * 1_000_000)),

@@ -327,6 +327,29 @@ const TimelineTracks = memo(function TimelineTracks({
                           SNAP @{item.cleanResetOffset}f
                         </span>
                       )}
+                    {(item.clip.resetEverySec ?? 0) > 0 &&
+                      !(item.clip.moshDuration ?? 0) &&
+                      !item.clip.keepKeys && (
+                        <span className="nle-clip-badge is-clean">
+                          RESET {item.clip.resetEverySec}s
+                        </span>
+                      )}
+                    {(item.clip.moshIntensity ?? 1) < 1 && (
+                      <span className="nle-clip-badge">
+                        {Math.round((item.clip.moshIntensity ?? 1) * 100)}%
+                      </span>
+                    )}
+                    {(item.clip.healRate ?? 0) > 0 && (
+                      <span className="nle-clip-badge is-clean">
+                        HEAL {Math.round((item.clip.healRate ?? 0) * 100)}%
+                      </span>
+                    )}
+                    {item.clip.blendMode &&
+                      item.clip.blendMode !== "source-over" && (
+                        <span className="nle-clip-badge">
+                          {item.clip.blendMode.toUpperCase()}
+                        </span>
+                      )}
                     {item.clip.repeat > 1 && (
                       <span className="nle-clip-badge">
                         x{item.clip.repeat}
